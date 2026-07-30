@@ -1,0 +1,1157 @@
+#!/usr/bin/env python3
+"""
+linux_diskspace.py - fleet disk/inode space discovery and gated reclaim.
+
+Two modes:
+
+  discover  Read-only. df/df -i per filesystem, du -x top-N on filesystems
+            over threshold, a known-culprit scan (logs, journald, dnf cache,
+            core dumps, old kernels), and an lsof +L1 deleted-open-file scan.
+            Writes a plan JSON plus an Excel report and a text summary.
+            Nothing on any host is ever modified.
+
+  apply     Consumes a plan JSON. Re-validates every candidate against live
+            state (a plan is a snapshot; disk state is volatile), shows the
+            target path and freeable bytes, asks per-host confirmation, then
+            executes and records actual bytes freed.
+
+You must only run this against hosts you are authorised to access.
+
+Typical use:
+    python3 linux_diskspace.py discover --hosts hosts.txt -u admin \\
+        --ask-sudo-pass --out plan.json
+    python3 linux_diskspace.py apply --plan plan.json -u admin --ask-sudo-pass
+
+hosts.txt format (one per line; blank lines and #comments ignored):
+    web01.example.com
+    admin@db01.example.com
+    10.0.0.5:2222            # host:port
+    bastion.example.com:22   # inline comments ok
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import concurrent.futures as cf
+from datetime import datetime, timezone
+
+from ssh_exec import SSHConfig, parse_hosts, run_fleet, run_one, host_label
+
+__version__ = "1.0.0"
+BUILD = "2026-07-30.initial"
+
+SCHEMA = "linux-diskspace.reclaim-plan"
+SCHEMA_MAJOR = 1
+SCHEMA_VERSION = "1.0"
+MAX_PLAN_AGE_DAYS = 7
+
+DEFAULT_KEEP_KERNELS = 2  # non-running kernels kept in addition to the running one
+
+ACTIONABLE = {"truncate", "delete", "vacuum", "clean", "remove"}
+
+# Filesystem types that are never real disk consumers; skipped for threshold
+# flagging and du. Keeping everything else (including nfs, overlay, btrfs...)
+# means a new/unusual fstype is reported rather than silently ignored.
+PSEUDO_FSTYPES = {
+    "tmpfs", "devtmpfs", "proc", "sysfs", "cgroup", "cgroup2", "devpts",
+    "mqueue", "tracefs", "debugfs", "securityfs", "pstore", "bpf", "autofs",
+    "rpc_pipefs", "configfs", "fusectl", "hugetlbfs", "binfmt_misc",
+    "selinuxfs", "nsfs",
+}
+
+# Hardcoded deny list. Checked against a realpath-resolved path (never the
+# literal candidate path) so a symlink cannot escape a protected tree. Not
+# overridable by any CLI flag or config.
+PROTECTED_PREFIXES = (
+    "/etc",
+    "/boot",
+    "/proc", "/sys", "/dev",
+    "/bin", "/sbin", "/lib", "/lib64",
+    "/usr",
+    "/root", "/home",
+    "/var/lib/mysql", "/var/lib/pgsql", "/var/lib/docker",
+    "/var/lib/containers", "/var/lib/libvirt",
+)
+
+
+def say(*a, **kw):
+    print(*a, **kw)
+    sys.stdout.flush()
+
+
+def human_bytes(n):
+    if n is None:
+        return "?"
+    n = float(n)
+    for unit in ("B", "K", "M", "G", "T", "P"):
+        if abs(n) < 1024.0:
+            return ("%d%s" % (n, unit)) if unit == "B" else ("%.1f%s" % (n, unit))
+        n /= 1024.0
+    return "%.1fE" % n
+
+
+def sh_quote(s):
+    return "'" + str(s).replace("'", "'\\''") + "'"
+
+
+def _to_int(s):
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pct(s):
+    if s is None:
+        return None
+    return _to_int(str(s).rstrip("%"))
+
+
+def _norm(p):
+    p = (p or "").rstrip("/")
+    return p or "/"
+
+
+def is_protected(path):
+    """Prefix check against PROTECTED_PREFIXES. `path` must already be
+    realpath-resolved by the caller -- this function does not touch the
+    filesystem."""
+    p = _norm(path)
+    for prefix in PROTECTED_PREFIXES:
+        prefix = _norm(prefix)
+        if p == prefix or p.startswith(prefix + "/"):
+            return True
+    return False
+
+
+# ----------------------------------------------------------------------------
+# Remote collector - discover phase 1 (df, df -i, known culprits). Uniform
+# across hosts except for the optional /tmp,/var/tmp age-based scan, so it is
+# built once and run via ssh_exec.run_fleet like any other single script.
+# Kept as a plain string (not an f-string) so $ and () are left intact.
+# ----------------------------------------------------------------------------
+_DISCOVER_PHASE1_BASE = r'''
+export LC_ALL=C
+emit(){ printf '@@SECTION %s\n' "$1"; }
+have(){ command -v "$1" >/dev/null 2>&1; }
+
+emit hostname
+hostname -f 2>/dev/null || hostname 2>/dev/null
+
+emit df_bytes
+df -PT -B1 2>/dev/null
+
+emit df_inodes
+df -PTi 2>/dev/null
+
+emit kernel_current
+uname -r 2>/dev/null
+
+emit kernels_installed
+have rpm && rpm -q kernel --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' 2>/dev/null | sort -V
+
+emit journal_usage
+have journalctl && journalctl --disk-usage 2>/dev/null
+
+emit dnf_cache
+[ -d /var/cache/dnf ] && du -sb /var/cache/dnf 2>/dev/null
+
+emit coredumps
+find /var/lib/systemd/coredump /var/crash -xdev -type f -printf '%s\t%p\n' 2>/dev/null
+
+emit rotated_logs
+find /var/log -xdev -type f \( -name '*.gz' -o -name '*.xz' -o -name '*.bz2' -o -name '*.old' -o -regex '.*\.[0-9]+' \) -printf '%s\t%p\n' 2>/dev/null
+
+emit current_logs
+find /var/log -xdev -maxdepth 2 -type f \( -name '*.log' -o -name messages -o -name secure -o -name cron -o -name maillog -o -name boot.log \) -printf '%s\t%p\n' 2>/dev/null
+
+emit tmp_usage
+du -sb /tmp /var/tmp 2>/dev/null
+
+emit deleted_open
+have lsof && lsof +L1 2>/dev/null
+'''
+
+
+def build_phase1_script(tmp_max_age_days):
+    extra = ""
+    if tmp_max_age_days is not None:
+        extra = (
+            "\nemit tmp_old_files\n"
+            "find /tmp /var/tmp -xdev -type f -mtime +" + str(tmp_max_age_days) +
+            r" -printf '%s\t%p\n' 2>/dev/null" + "\n"
+        )
+    return _DISCOVER_PHASE1_BASE + extra
+
+
+def build_du_script(mounts, top, depth, timeout):
+    """Phase 2: du -x top-N on filesystems already known to be flagged.
+    Per-host (the mount list differs), so it is not run via run_fleet."""
+    lines = ["export LC_ALL=C",
+             "emit(){ printf '@@SECTION %s\\n' \"$1\"; }"]
+    for m in mounts:
+        q = sh_quote(m)
+        lines.append("emit " + q)
+        lines.append(
+            "timeout %ds du -x --max-depth=%d -B1 -- %s 2>/dev/null | "
+            "sort -k1,1rn | head -n %d" % (timeout, depth, q, top))
+    return "\n".join(lines) + "\n"
+
+
+_SECTION_RE = re.compile(r'^@@SECTION (.+)$')
+
+
+def split_sections(raw):
+    sections = {}
+    cur = None
+    for line in raw.splitlines():
+        m = _SECTION_RE.match(line)
+        if m:
+            cur = m.group(1)
+            sections[cur] = []
+        elif cur is not None:
+            sections[cur].append(line)
+    return sections
+
+
+def _first_nonblank(lines):
+    for ln in lines:
+        if ln.strip():
+            return ln.strip()
+    return None
+
+
+def parse_df(lines, inode=False):
+    """Parse `df -PT -B1` / `df -PTi` output (header + one line per fs)."""
+    out = []
+    rows = [ln for ln in lines if ln.strip()]
+    for ln in rows[1:]:  # skip header
+        parts = ln.split()
+        if len(parts) < 7:
+            continue
+        fs, fstype = parts[0], parts[1]
+        mount = " ".join(parts[6:])
+        if inode:
+            out.append({
+                "filesystem": fs, "fstype": fstype,
+                "inodes": _to_int(parts[2]), "inodes_used": _to_int(parts[3]),
+                "inodes_free": _to_int(parts[4]),
+                "inode_use_pct": _pct(parts[5]),
+                "mountpoint": mount,
+            })
+        else:
+            out.append({
+                "filesystem": fs, "fstype": fstype,
+                "size_bytes": _to_int(parts[2]), "used_bytes": _to_int(parts[3]),
+                "avail_bytes": _to_int(parts[4]),
+                "use_pct": _pct(parts[5]),
+                "mountpoint": mount,
+            })
+    return out
+
+
+def parse_sized_list(lines):
+    """`SIZE\\tPATH` per line, as produced by `find -printf` and `du`."""
+    out = []
+    for ln in lines:
+        if not ln.strip():
+            continue
+        parts = ln.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        n = _to_int(parts[0])
+        if n is None:
+            continue
+        out.append({"size_bytes": n, "path": parts[1]})
+    return out
+
+
+def parse_single_sized(lines):
+    for ln in lines:
+        parts = ln.split("\t", 1)
+        if parts and parts[0].strip().isdigit():
+            return int(parts[0].strip())
+    return None
+
+
+_JOURNAL_SIZE_RE = re.compile(r'(\d+(?:\.\d+)?)\s*([KMGT])?B?\b', re.IGNORECASE)
+_SIZE_UNITS = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
+
+
+def parse_journal_usage(lines):
+    text = " ".join(lines)
+    m = _JOURNAL_SIZE_RE.search(text)
+    if not m:
+        return None
+    val, unit = m.group(1), (m.group(2) or "").upper()
+    return int(float(val) * _SIZE_UNITS.get(unit, 1))
+
+
+def parse_kernels(lines):
+    return [ln.strip() for ln in lines if ln.strip()]
+
+
+def parse_deleted_open(lines):
+    """Best-effort parse of `lsof +L1` (COMMAND PID USER FD TYPE DEVICE
+    SIZE/OFF NLINK NODE NAME). +L1 already restricts to zero-link (deleted)
+    files, so every data row is a candidate; malformed rows are skipped."""
+    out = []
+    for ln in lines:
+        if not ln.strip() or ln.startswith("COMMAND"):
+            continue
+        parts = ln.split(None, 9)
+        if len(parts) < 10:
+            continue
+        command, pid = parts[0], parts[1]
+        size_off, name = parts[6], parts[9]
+        out.append({"command": command, "pid": pid,
+                    "size_bytes": _to_int(size_off), "path": name})
+    return out
+
+
+def parse_du_sections(raw):
+    sec = split_sections(raw)
+    return {mount: parse_sized_list(lines) for mount, lines in sec.items()}
+
+
+def flag_filesystems(df_rows, df_inode_rows, threshold, inode_threshold):
+    inode_by_mount = {r["mountpoint"]: r for r in df_inode_rows}
+    out = []
+    for r in df_rows:
+        if r["fstype"] in PSEUDO_FSTYPES:
+            continue
+        fs = dict(r)
+        inode_r = inode_by_mount.get(r["mountpoint"])
+        fs["inode_use_pct"] = inode_r["inode_use_pct"] if inode_r else None
+        fs["flagged_bytes"] = fs["use_pct"] is not None and fs["use_pct"] >= threshold
+        fs["flagged_inodes"] = (fs["inode_use_pct"] is not None and
+                                fs["inode_use_pct"] >= inode_threshold)
+        fs["flagged"] = fs["flagged_bytes"] or fs["flagged_inodes"]
+        fs["du_top"] = []
+        out.append(fs)
+    return out
+
+
+def kernel_remove_candidates(current, installed, keep_extra):
+    """installed is already version-sorted ascending (`sort -V` on the
+    remote). Keep the running kernel plus the newest `keep_extra` others."""
+    others = [k for k in installed if k != current]
+    keep = set(others[-keep_extra:]) if keep_extra > 0 else set()
+    return [k for k in others if k not in keep]
+
+
+# ----------------------------------------------------------------------------
+# discover
+# ----------------------------------------------------------------------------
+
+def parse_phase1(raw, args):
+    sec = split_sections(raw)
+    df_rows = parse_df(sec.get("df_bytes", []))
+    df_inode_rows = parse_df(sec.get("df_inodes", []), inode=True)
+    current = _first_nonblank(sec.get("kernel_current", [])) or ""
+    installed = parse_kernels(sec.get("kernels_installed", []))
+
+    tmp_old = []
+    if args.tmp_max_age_days is not None:
+        tmp_old = parse_sized_list(sec.get("tmp_old_files", []))
+
+    return {
+        "hostname": _first_nonblank(sec.get("hostname", [])) or "",
+        "filesystems": flag_filesystems(df_rows, df_inode_rows,
+                                        args.threshold, args.inode_threshold),
+        "kernel_current": current,
+        "kernels_installed": installed,
+        "kernel_remove_candidates": kernel_remove_candidates(
+            current, installed, args.keep_kernels),
+        "journal_usage_bytes": parse_journal_usage(sec.get("journal_usage", [])),
+        "dnf_cache_bytes": parse_single_sized(sec.get("dnf_cache", [])),
+        "coredumps": parse_sized_list(sec.get("coredumps", [])),
+        "rotated_logs": parse_sized_list(sec.get("rotated_logs", [])),
+        "current_logs": parse_sized_list(sec.get("current_logs", [])),
+        "tmp_usage": parse_sized_list(sec.get("tmp_usage", [])),
+        "tmp_old_files": tmp_old,
+        "deleted_open": parse_deleted_open(sec.get("deleted_open", [])),
+    }
+
+
+def build_candidates(host_data, args):
+    cands = []
+
+    def add(cid, cls, action, path, freeable, detail=None):
+        if path and is_protected(path):
+            return  # defensive; none of these scopes should ever hit this
+        cands.append({"id": cid, "class": cls, "action": action, "path": path,
+                      "freeable_bytes": freeable, "detail": detail or {}})
+
+    for log in host_data["current_logs"]:
+        if log["size_bytes"] and log["size_bytes"] > 0:
+            add("current_log:%s" % log["path"], "current_log", "truncate",
+                log["path"], log["size_bytes"])
+
+    for log in host_data["rotated_logs"]:
+        add("rotated_log:%s" % log["path"], "rotated_log", "delete",
+            log["path"], log["size_bytes"])
+
+    for cd in host_data["coredumps"]:
+        add("coredump:%s" % cd["path"], "coredump", "delete",
+            cd["path"], cd["size_bytes"])
+
+    for f in host_data["tmp_old_files"]:
+        add("tmp:%s" % f["path"], "tmp", "delete", f["path"], f["size_bytes"],
+            {"min_age_days": args.tmp_max_age_days})
+
+    if host_data["journal_usage_bytes"]:
+        cands.append({"id": "journal:vacuum", "class": "journal",
+                      "action": "vacuum", "path": None,
+                      "freeable_bytes": host_data["journal_usage_bytes"],
+                      "detail": {}})
+
+    if host_data["dnf_cache_bytes"]:
+        cands.append({"id": "dnf_cache:clean", "class": "dnf_cache",
+                      "action": "clean", "path": "/var/cache/dnf",
+                      "freeable_bytes": host_data["dnf_cache_bytes"],
+                      "detail": {}})
+
+    if host_data["kernel_remove_candidates"]:
+        cands.append({"id": "old_kernel:remove", "class": "old_kernel",
+                      "action": "remove", "path": None, "freeable_bytes": None,
+                      "detail": {"current": host_data["kernel_current"],
+                                 "installed": host_data["kernels_installed"],
+                                 "remove_candidates":
+                                     host_data["kernel_remove_candidates"],
+                                 "keep_kernels": args.keep_kernels}})
+
+    for f in host_data["deleted_open"]:
+        cands.append({"id": "deleted_open:%s:%s" % (f["pid"], f["path"]),
+                      "class": "deleted_open", "action": "report_only",
+                      "path": f["path"], "freeable_bytes": f["size_bytes"],
+                      "detail": {"command": f["command"], "pid": f["pid"]}})
+
+    return cands
+
+
+def build_plan(parsed, unreachable, connect_by_label, args):
+    hosts_out = []
+    total_candidates = total_freeable = total_flagged_fs = 0
+
+    for label, data in parsed.items():
+        cands = build_candidates(data, args)
+        total_candidates += len(cands)
+        total_freeable += sum(c["freeable_bytes"] or 0 for c in cands
+                              if c["action"] != "report_only")
+        total_flagged_fs += sum(1 for fs in data["filesystems"] if fs["flagged"])
+        hosts_out.append({
+            "host": label,
+            "connect": connect_by_label.get(label),
+            "hostname": data["hostname"],
+            "reachable": True,
+            "filesystems": data["filesystems"],
+            "kernel_current": data["kernel_current"],
+            "kernels_installed": data["kernels_installed"],
+            "tmp_usage": data["tmp_usage"],
+            "candidates": cands,
+        })
+
+    return {
+        "schema": SCHEMA,
+        "schema_version": SCHEMA_VERSION,
+        "generated": datetime.now(timezone.utc).isoformat(),
+        "generator": {"tool": "linux-diskspace", "version": __version__,
+                      "build": BUILD},
+        "params": {"threshold": args.threshold,
+                   "inode_threshold": args.inode_threshold,
+                   "top": args.top, "du_depth": args.du_depth,
+                   "du_timeout": args.du_timeout,
+                   "keep_kernels": args.keep_kernels,
+                   "tmp_max_age_days": args.tmp_max_age_days},
+        "summary": {"hosts_total": len(parsed) + len(unreachable),
+                    "hosts_ok": len(parsed),
+                    "hosts_unreachable": len(unreachable),
+                    "filesystems_flagged": total_flagged_fs,
+                    "candidates": total_candidates,
+                    "freeable_bytes_estimate": total_freeable},
+        "hosts": hosts_out,
+        "unreachable": unreachable,
+    }
+
+
+def write_json(path, data):
+    with open(path, "w") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+
+
+def _default_sibling(path, ext):
+    base, _ = os.path.splitext(path)
+    return base + ext
+
+
+def write_text_report(path, plan):
+    lines = ["linux-diskspace discover report",
+             "generated: %s" % plan["generated"]]
+    s = plan["summary"]
+    lines.append("hosts: %d ok, %d unreachable | filesystems flagged: %d | "
+                 "candidates: %d (~%s freeable)"
+                 % (s["hosts_ok"], s["hosts_unreachable"],
+                    s["filesystems_flagged"], s["candidates"],
+                    human_bytes(s["freeable_bytes_estimate"])))
+    lines.append("")
+
+    for h in plan["hosts"]:
+        lines.append("== %s (%s) ==" % (h["host"], h["hostname"] or "?"))
+        for fs in h["filesystems"]:
+            if not fs["flagged"]:
+                continue
+            lines.append("  %s  %s  %s%% used, %s%% inodes  [FLAGGED]"
+                         % (fs["mountpoint"], fs["fstype"], fs["use_pct"],
+                            fs["inode_use_pct"]))
+            for d in fs.get("du_top", [])[:5]:
+                lines.append("      %10s  %s"
+                             % (human_bytes(d["size_bytes"]), d["path"]))
+        if h["candidates"]:
+            lines.append("  reclaim candidates:")
+            ranked = sorted(h["candidates"],
+                            key=lambda c: c["freeable_bytes"] or 0, reverse=True)
+            for c in ranked:
+                lines.append("    [%-12s] %-10s %10s  %s"
+                             % (c["class"], c["action"],
+                                human_bytes(c["freeable_bytes"]), c["path"] or ""))
+        lines.append("")
+
+    for u in plan["unreachable"]:
+        lines.append("!! %s unreachable: %s" % (u["host"], u["error"]))
+
+    with open(path, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+def write_discover_xlsx(path, plan):
+    from openpyxl import Workbook
+    from xlsx_safe import guard, safe_sheet_name, sweep
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = safe_sheet_name("Summary")
+    s = plan["summary"]
+    rows = [
+        ("Tool", "linux-diskspace %s [build %s]" % (__version__, BUILD)),
+        ("Generated", plan["generated"]),
+        ("Hosts OK", s["hosts_ok"]),
+        ("Hosts unreachable", s["hosts_unreachable"]),
+        ("Filesystems flagged", s["filesystems_flagged"]),
+        ("Reclaim candidates", s["candidates"]),
+        ("Estimated freeable", human_bytes(s["freeable_bytes_estimate"])),
+        ("Threshold (bytes %)", plan["params"]["threshold"]),
+        ("Threshold (inodes %)", plan["params"]["inode_threshold"]),
+    ]
+    for r, (k, v) in enumerate(rows, start=1):
+        ws.cell(row=r, column=1, value=k)
+        guard(ws.cell(row=r, column=2, value=v))
+
+    used = {ws.title.lower()}
+    ws2 = wb.create_sheet(safe_sheet_name("Filesystems", used))
+    ws2.append(["Host", "Hostname", "Mount", "Type", "Size", "Used", "Avail",
+               "Use%", "Inode Use%", "Flagged", "Top consumers"])
+    for h in plan["hosts"]:
+        for fs in h["filesystems"]:
+            top = "; ".join("%s (%s)" % (d["path"], human_bytes(d["size_bytes"]))
+                            for d in fs.get("du_top", [])[:5])
+            ws2.append([h["host"], h["hostname"], fs["mountpoint"], fs["fstype"],
+                       human_bytes(fs["size_bytes"]), human_bytes(fs["used_bytes"]),
+                       human_bytes(fs["avail_bytes"]), fs["use_pct"],
+                       fs["inode_use_pct"], "yes" if fs["flagged"] else "", top])
+            for cell in ws2[ws2.max_row]:
+                guard(cell)
+
+    ws3 = wb.create_sheet(safe_sheet_name("Candidates", used))
+    ws3.append(["Host", "Class", "Action", "Path", "Freeable", "Detail"])
+    for h in plan["hosts"]:
+        for c in h["candidates"]:
+            freeable = human_bytes(c["freeable_bytes"]) if c["freeable_bytes"] is not None else "?"
+            ws3.append([h["host"], c["class"], c["action"], c["path"] or "",
+                       freeable, json.dumps(c["detail"]) if c["detail"] else ""])
+            for cell in ws3[ws3.max_row]:
+                guard(cell)
+
+    ws4 = wb.create_sheet(safe_sheet_name("Unreachable", used))
+    ws4.append(["Host", "Error"])
+    for u in plan["unreachable"]:
+        ws4.append([u["host"], u["error"]])
+        for cell in ws4[ws4.max_row]:
+            guard(cell)
+
+    sweep(wb)
+    wb.save(path)
+
+
+def discover_main(args):
+    hosts = parse_hosts(args.hosts)
+    if not hosts:
+        say("ERROR: no hosts found in %s" % args.hosts)
+        return 2
+
+    cfg = cfg_from_args(args)
+    cfg.resolve_passwords()
+    connect_by_label = {host_label(h): {"target": h["target"], "user": h["user"],
+                                        "port": h["port"]} for h in hosts}
+    hosts_by_label = {host_label(h): h for h in hosts}
+
+    say("")
+    say("Phase 1/2: collecting df, inodes and known culprits on %d host(s)..."
+        % len(hosts))
+    script1 = build_phase1_script(args.tmp_max_age_days)
+    raw_by_host = {}
+    unreachable = []
+    for res in run_fleet(hosts, script1, cfg, workers=args.workers):
+        if res.ok:
+            raw_by_host[res.host] = res.stdout
+            say("  ok   %s" % res.host)
+        else:
+            unreachable.append({"host": res.host, "error": res.error})
+            say("  FAIL %s: %s" % (res.host, res.error))
+
+    parsed = {label: parse_phase1(raw, args) for label, raw in raw_by_host.items()}
+
+    phase2_targets = {}
+    for label, data in parsed.items():
+        mounts = [fs["mountpoint"] for fs in data["filesystems"] if fs["flagged"]]
+        if mounts:
+            phase2_targets[label] = mounts
+
+    if phase2_targets:
+        say("")
+        say("Phase 2/2: du -x top-%d on flagged filesystem(s) (%d host(s))..."
+            % (args.top, len(phase2_targets)))
+        with cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
+            futs = {}
+            for label, mounts in phase2_targets.items():
+                script2 = build_du_script(mounts, args.top, args.du_depth,
+                                          args.du_timeout)
+                futs[ex.submit(run_one, hosts_by_label[label], script2, cfg)] = label
+            for fut in cf.as_completed(futs):
+                label = futs[fut]
+                res = fut.result()
+                if res.ok:
+                    du_by_mount = parse_du_sections(res.stdout)
+                    for fs in parsed[label]["filesystems"]:
+                        if fs["mountpoint"] in du_by_mount:
+                            fs["du_top"] = du_by_mount[fs["mountpoint"]]
+                    say("  ok   %s" % label)
+                else:
+                    say("  FAIL %s (du): %s" % (label, res.error))
+
+    plan = build_plan(parsed, unreachable, connect_by_label, args)
+    write_json(args.out, plan)
+    xlsx_path = args.xlsx or _default_sibling(args.out, ".xlsx")
+    write_discover_xlsx(xlsx_path, plan)
+    report_path = args.report or _default_sibling(args.out, ".txt")
+    write_text_report(report_path, plan)
+
+    s = plan["summary"]
+    say("")
+    say("Done: %d host(s) ok, %d unreachable, %d filesystem(s) flagged, "
+        "%d reclaim candidate(s) (~%s freeable)."
+        % (s["hosts_ok"], s["hosts_unreachable"], s["filesystems_flagged"],
+           s["candidates"], human_bytes(s["freeable_bytes_estimate"])))
+    say("Plan: %s   Report: %s   Excel: %s" % (args.out, report_path, xlsx_path))
+    return 0
+
+
+# ----------------------------------------------------------------------------
+# apply
+# ----------------------------------------------------------------------------
+
+class PlanError(Exception):
+    pass
+
+
+def load_plan(path, force=False, now=None):
+    try:
+        with open(path) as fh:
+            plan = json.load(fh)
+    except (OSError, ValueError) as e:
+        raise PlanError("cannot read plan: %s" % e)
+    if plan.get("schema") != SCHEMA:
+        raise PlanError("not a %s (got %r)" % (SCHEMA, plan.get("schema")))
+    if str(plan.get("schema_version", "")).split(".")[0] != str(SCHEMA_MAJOR):
+        raise PlanError("unsupported schema_version %r" % plan.get("schema_version"))
+    age = plan_age_days(plan.get("generated"), now=now)
+    if age is not None and age > MAX_PLAN_AGE_DAYS and not force:
+        raise PlanError("plan is %.1f days old (> %d); rerun discover or pass "
+                        "--force" % (age, MAX_PLAN_AGE_DAYS))
+    return plan
+
+
+def plan_age_days(generated, now=None):
+    if not generated:
+        return None
+    try:
+        gen = datetime.fromisoformat(generated)
+    except ValueError:
+        return None
+    if gen.tzinfo is None:
+        gen = gen.replace(tzinfo=timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    return (now - gen).total_seconds() / 86400.0
+
+
+def actionable_candidates(host_entry):
+    return [c for c in host_entry["candidates"] if c["action"] in ACTIONABLE]
+
+
+def _protected_prefix_bash():
+    return [
+        "prefixes=(" + " ".join(sh_quote(p) for p in PROTECTED_PREFIXES) + ")",
+        "is_protected(){",
+        "  local p=\"$1\"",
+        "  for pre in \"${prefixes[@]}\"; do",
+        "    case \"$p\" in",
+        "      \"$pre\"|\"$pre\"/*) return 0 ;;",
+        "    esac",
+        "  done",
+        "  return 1",
+        "}",
+        "have(){ command -v \"$1\" >/dev/null 2>&1; }",
+    ]
+
+
+def build_verify_script(indexed_candidates):
+    """indexed_candidates: [(idx, candidate dict), ...]. Re-validates every
+    candidate against live state; never trusts the plan's snapshot numbers."""
+    lines = ["export LC_ALL=C"] + _protected_prefix_bash()
+
+    for idx, c in indexed_candidates:
+        tag = str(idx)
+        cls = c["class"]
+        if cls in ("current_log", "rotated_log", "coredump", "tmp"):
+            path = sh_quote(c["path"])
+            lines.append("rp=$(realpath -e -- " + path + " 2>/dev/null)")
+            lines.append("if [ -z \"$rp\" ]; then")
+            lines.append("  printf 'RESULT\\t" + tag + "\\tmissing\\n'")
+            lines.append("elif is_protected \"$rp\"; then")
+            lines.append("  printf 'RESULT\\t" + tag + "\\tprotected\\t%s\\n' \"$rp\"")
+            lines.append("else")
+            lines.append("  sz=$(stat -c %s -- \"$rp\" 2>/dev/null)")
+            if cls == "tmp":
+                min_age = c["detail"]["min_age_days"]
+                lines.append("  if [ -z \"$(find \"$rp\" -maxdepth 0 -mtime +" +
+                             str(min_age) + " 2>/dev/null)\" ]; then")
+                lines.append("    printf 'RESULT\\t" + tag + "\\ttoo_new\\t%s\\n' \"$rp\"")
+                lines.append("  else")
+                lines.append("    printf 'RESULT\\t" + tag +
+                             "\\tok\\t%s\\t%s\\n' \"$rp\" \"$sz\"")
+                lines.append("  fi")
+            else:
+                lines.append("  printf 'RESULT\\t" + tag +
+                             "\\tok\\t%s\\t%s\\n' \"$rp\" \"$sz\"")
+            lines.append("fi")
+        elif cls == "journal":
+            lines.append("if have journalctl; then")
+            lines.append("  u=$(journalctl --disk-usage 2>/dev/null)")
+            lines.append("  printf 'RESULT\\t" + tag + "\\tok\\t%s\\n' \"$u\"")
+            lines.append("else")
+            lines.append("  printf 'RESULT\\t" + tag + "\\tmissing\\n'")
+            lines.append("fi")
+        elif cls == "dnf_cache":
+            lines.append("if [ -d /var/cache/dnf ]; then")
+            lines.append("  sz=$(du -sb /var/cache/dnf 2>/dev/null | cut -f1)")
+            lines.append("  printf 'RESULT\\t" + tag + "\\tok\\t%s\\n' \"$sz\"")
+            lines.append("else")
+            lines.append("  printf 'RESULT\\t" + tag + "\\tmissing\\n'")
+            lines.append("fi")
+        elif cls == "old_kernel":
+            keep_total = 1 + c["detail"]["keep_kernels"]
+            lines.append("cur=$(uname -r)")
+            lines.append("rem=$(have dnf && dnf repoquery --installonly "
+                         "--latest-limit=-" + str(keep_total) +
+                         " -q 2>/dev/null | tr '\\n' ',')")
+            lines.append("printf 'RESULT\\t" + tag +
+                         "\\tok\\t%s\\t%s\\n' \"$cur\" \"$rem\"")
+        else:
+            lines.append("printf 'RESULT\\t" + tag + "\\tunsupported\\n'")
+
+    return "\n".join(lines) + "\n"
+
+
+def parse_verify_results(raw):
+    out = {}
+    for ln in raw.splitlines():
+        if not ln.startswith("RESULT\t"):
+            continue
+        parts = ln.split("\t")
+        if len(parts) < 3:
+            continue
+        out[parts[1]] = {"status": parts[2], "extra": parts[3:]}
+    return out
+
+
+def build_live_view(indexed, results):
+    live = []
+    for idx, c in indexed:
+        r = results.get(str(idx))
+        if not r or r["status"] != "ok":
+            continue
+        entry = dict(c)
+        entry["_idx"] = idx
+        entry["_verify"] = r["extra"]
+        live.append(entry)
+    return live
+
+
+def show_host_candidates(host, live):
+    say("")
+    say("%s:" % host)
+    for c in live:
+        cls, v = c["class"], c["_verify"]
+        if cls == "journal":
+            say("  [journal]    vacuum   current usage: %s" % (v[0] if v else "?"))
+        elif cls == "dnf_cache":
+            say("  [dnf_cache]  clean    /var/cache/dnf  %s"
+                % human_bytes(_to_int(v[0]) if v else None))
+        elif cls == "old_kernel":
+            cur = v[0] if len(v) > 0 else "?"
+            rem = [x for x in (v[1].split(",") if len(v) > 1 and v[1] else []) if x]
+            say("  [old_kernel] remove   running=%s  remove=%s"
+                % (cur, ", ".join(rem) or "(none)"))
+        else:
+            rp = v[0] if len(v) > 0 else c["path"]
+            sz = _to_int(v[1]) if len(v) > 1 else None
+            say("  [%-11s] %-8s %s  %s" % (cls, c["action"], rp, human_bytes(sz)))
+
+
+def build_execute_script(live, journal_keep_size):
+    lines = ["export LC_ALL=C"] + _protected_prefix_bash()
+
+    def guarded_path_action(tag, quoted_rp, cmd):
+        return [
+            "if is_protected " + quoted_rp + "; then",
+            "  printf 'DONE\\t" + tag + "\\t1\\tprotected\\t-\\n'",
+            "else",
+            "  before=$(stat -c %s -- " + quoted_rp + " 2>/dev/null)",
+            "  " + cmd,
+            "  rc=$?",
+            "  after=$(stat -c %s -- " + quoted_rp + " 2>/dev/null)",
+            "  printf 'DONE\\t" + tag + "\\t%s\\t%s\\t%s\\n' \"$rc\" "
+            "\"$before\" \"${after:-0}\"",
+            "fi",
+        ]
+
+    for c in live:
+        tag = str(c["_idx"])
+        cls = c["class"]
+        v = c["_verify"]
+        if cls == "current_log":
+            rp = sh_quote(v[0])
+            lines += guarded_path_action(tag, rp, "truncate -s 0 -- " + rp)
+        elif cls in ("rotated_log", "coredump", "tmp"):
+            rp = sh_quote(v[0])
+            lines += guarded_path_action(tag, rp, "rm -f -- " + rp)
+        elif cls == "journal":
+            lines.append("before=$(journalctl --disk-usage 2>/dev/null)")
+            lines.append("journalctl --vacuum-size=" +
+                         sh_quote(journal_keep_size) + " >/dev/null 2>&1")
+            lines.append("rc=$?")
+            lines.append("after=$(journalctl --disk-usage 2>/dev/null)")
+            lines.append("printf 'DONE\\t" + tag +
+                         "\\t%s\\t%s\\t%s\\n' \"$rc\" \"$before\" \"$after\"")
+        elif cls == "dnf_cache":
+            lines.append("before=$(du -sb /var/cache/dnf 2>/dev/null | cut -f1)")
+            lines.append("dnf clean packages -q >/dev/null 2>&1")
+            lines.append("rc=$?")
+            lines.append("after=$(du -sb /var/cache/dnf 2>/dev/null | cut -f1)")
+            lines.append("printf 'DONE\\t" + tag +
+                         "\\t%s\\t%s\\t%s\\n' \"$rc\" \"$before\" \"$after\"")
+        elif cls == "old_kernel":
+            rem = v[1].rstrip(",") if len(v) > 1 else ""
+            pkgs = [p for p in rem.split(",") if p]
+            if not pkgs:
+                lines.append("printf 'DONE\\t" + tag + "\\t0\\tnone\\t-\\n'")
+                continue
+            pkg_args = " ".join(sh_quote(p) for p in pkgs)
+            lines.append("dnf remove -y " + pkg_args + " >/dev/null 2>&1")
+            lines.append("rc=$?")
+            lines.append("printf 'DONE\\t" + tag + "\\t%s\\t" + sh_quote(rem) +
+                         "\\t-\\n' \"$rc\"")
+        else:
+            lines.append("printf 'DONE\\t" + tag + "\\t1\\tunsupported\\t-\\n'")
+
+    return "\n".join(lines) + "\n"
+
+
+def parse_execute_results(res, live):
+    outcomes = []
+    if not res.ok:
+        for c in live:
+            outcomes.append({"id": c["id"], "class": c["class"],
+                             "action": c["action"], "path": c.get("path"),
+                             "ok": False, "freed_bytes": 0, "error": res.error})
+        return outcomes
+
+    done = {}
+    for ln in res.stdout.splitlines():
+        if not ln.startswith("DONE\t"):
+            continue
+        parts = ln.split("\t")
+        if len(parts) < 5:
+            continue
+        done[parts[1]] = parts[2:5]
+
+    for c in live:
+        idx = str(c["_idx"])
+        d = done.get(idx)
+        base = {"id": c["id"], "class": c["class"], "action": c["action"],
+                "path": c.get("path")}
+        if not d:
+            outcomes.append(dict(base, ok=False, freed_bytes=0, error="no result"))
+            continue
+        rc, field1, field2 = d
+        ok = rc == "0"
+        if c["class"] == "old_kernel":
+            removed = [] if field1 in ("none", "") else field1.split(",")
+            outcomes.append(dict(base, ok=ok, freed_bytes=0,
+                                 error=None if ok else "dnf remove failed",
+                                 removed=removed))
+            continue
+        if field1 == "protected":
+            outcomes.append(dict(base, ok=False, freed_bytes=0,
+                                 error="protected path"))
+            continue
+        before, after = _to_int(field1), _to_int(field2)
+        freed = max(0, (before or 0) - (after or 0)) if before is not None else 0
+        outcomes.append(dict(base, ok=ok, freed_bytes=freed,
+                             error=None if ok else ("rc=%s" % rc)))
+    return outcomes
+
+
+def build_apply_results(outcomes):
+    records = []
+    applied = failed = 0
+    freed_total = 0
+    for host, items in outcomes.items():
+        for o in items:
+            records.append(dict(o, host=host))
+            if o["ok"]:
+                applied += 1
+                freed_total += o.get("freed_bytes", 0)
+            else:
+                failed += 1
+    return {
+        "schema": "linux-diskspace.apply-results",
+        "schema_version": "1.0",
+        "generated": datetime.now(timezone.utc).isoformat(),
+        "generator": {"tool": "linux-diskspace", "version": __version__,
+                      "build": BUILD},
+        "summary": {"applied": applied, "failed": failed,
+                    "freed_bytes": freed_total},
+        "records": records,
+    }
+
+
+def write_apply_xlsx(path, results):
+    from openpyxl import Workbook
+    from xlsx_safe import guard, safe_sheet_name, sweep
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = safe_sheet_name("Summary")
+    s = results["summary"]
+    rows = [
+        ("Tool", "linux-diskspace %s [build %s]" % (__version__, BUILD)),
+        ("Generated", results["generated"]),
+        ("Applied", s["applied"]),
+        ("Failed", s["failed"]),
+        ("Freed", human_bytes(s["freed_bytes"])),
+    ]
+    for r, (k, v) in enumerate(rows, start=1):
+        ws.cell(row=r, column=1, value=k)
+        guard(ws.cell(row=r, column=2, value=v))
+
+    ws2 = wb.create_sheet(safe_sheet_name("Results", {ws.title.lower()}))
+    ws2.append(["Host", "Class", "Action", "Path", "OK", "Freed", "Error"])
+    for rec in results["records"]:
+        ws2.append([rec["host"], rec["class"], rec["action"], rec.get("path") or "",
+                    "yes" if rec["ok"] else "no", human_bytes(rec.get("freed_bytes", 0)),
+                    rec.get("error") or ""])
+        for cell in ws2[ws2.max_row]:
+            guard(cell)
+
+    sweep(wb)
+    wb.save(path)
+
+
+def apply_main(args):
+    try:
+        plan = load_plan(args.plan, force=args.force)
+    except PlanError as e:
+        say("ERROR: %s" % e)
+        return 2
+
+    hosts_entries = [h for h in plan["hosts"] if actionable_candidates(h)]
+    if not hosts_entries:
+        say("Plan has no actionable reclaim candidates. Nothing to do.")
+        return 0
+
+    if not sys.stdin.isatty():
+        say("ERROR: apply requires an interactive terminal for per-host "
+            "confirmation. There is deliberately no unattended mode.")
+        return 2
+
+    cfg = cfg_from_args(args)
+    cfg.resolve_passwords()
+
+    say("")
+    say("Re-validating %d host(s) against live state..." % len(hosts_entries))
+    verify_by_host = {}
+    with cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
+        futs = {}
+        for h in hosts_entries:
+            indexed = list(enumerate(actionable_candidates(h)))
+            script = build_verify_script(indexed)
+            futs[ex.submit(run_one, h["connect"], script, cfg)] = (h, indexed)
+        for fut in cf.as_completed(futs):
+            h, indexed = futs[fut]
+            res = fut.result()
+            if res.ok:
+                verify_by_host[h["host"]] = (indexed, parse_verify_results(res.stdout))
+                say("  ok   %s" % h["host"])
+            else:
+                say("  FAIL %s: %s" % (h["host"], res.error))
+
+    approved = {}
+    for h in hosts_entries:
+        v = verify_by_host.get(h["host"])
+        if not v:
+            continue
+        live = build_live_view(*v)
+        if not live:
+            continue
+        show_host_candidates(h["host"], live)
+        ans = input("Apply %d action(s) on %s? [y/N/q] "
+                    % (len(live), h["host"])).strip().lower()
+        if ans == "q":
+            say("Stopping.")
+            break
+        if ans == "y":
+            approved[h["host"]] = live
+
+    if not approved:
+        say("")
+        say("Nothing approved; no changes were made.")
+        return 0
+
+    say("")
+    say("Applying to %d host(s)..." % len(approved))
+    outcomes = {}
+    with cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
+        futs = {}
+        for h in hosts_entries:
+            live = approved.get(h["host"])
+            if not live:
+                continue
+            script = build_execute_script(live, args.journal_keep_size)
+            futs[ex.submit(run_one, h["connect"], script, cfg)] = h
+        for fut in cf.as_completed(futs):
+            h = futs[fut]
+            res = fut.result()
+            outcomes[h["host"]] = parse_execute_results(res, approved[h["host"]])
+            good = sum(1 for o in outcomes[h["host"]] if o["ok"])
+            say("  %s: %d/%d applied" % (h["host"], good, len(outcomes[h["host"]])))
+
+    results = build_apply_results(outcomes)
+    write_json(args.results, results)
+    write_apply_xlsx(args.output, results)
+
+    s = results["summary"]
+    say("")
+    say("Done: %d applied, %d failed. Freed ~%s."
+        % (s["applied"], s["failed"], human_bytes(s["freed_bytes"])))
+    say("Results: %s   Excel: %s" % (args.results, args.output))
+    return 1 if s["failed"] else 0
+
+
+# ----------------------------------------------------------------------------
+# CLI
+# ----------------------------------------------------------------------------
+
+def cfg_from_args(args):
+    return SSHConfig(
+        user=args.user, port=args.port, identity=args.identity,
+        escalate=args.escalate, ask_ssh_pass=args.ask_ssh_pass,
+        ssh_pass_env=args.ssh_pass_env, ask_sudo_pass=args.ask_sudo_pass,
+        sudo_pass_same_as_ssh=args.sudo_pass_same_as_ssh,
+        host_key_checking=args.host_key_checking, ssh_opts=args.ssh_opt,
+        connect_timeout=args.connect_timeout, cmd_timeout=args.cmd_timeout)
+
+
+def _add_ssh_args(p):
+    p.add_argument("-u", "--user", help="default SSH user")
+    p.add_argument("-p", "--port", help="default SSH port")
+    p.add_argument("-i", "--identity", help="SSH private key")
+    p.add_argument("--escalate", choices=("none", "sudo"), default="sudo")
+    p.add_argument("--ask-sudo-pass", action="store_true")
+    p.add_argument("--sudo-pass-same-as-ssh", action="store_true")
+    p.add_argument("--ask-ssh-pass", action="store_true")
+    p.add_argument("--ssh-pass-env", metavar="VAR")
+    p.add_argument("--ssh-opt", action="append", default=[], metavar="OPT")
+    p.add_argument("--host-key-checking", default="accept-new")
+    p.add_argument("--connect-timeout", type=int, default=10)
+    p.add_argument("--cmd-timeout", type=int, default=120)
+    p.add_argument("--workers", type=int, default=8,
+                   help="parallel hosts (default: %(default)s)")
+    p.add_argument("--keep-kernels", type=int, default=DEFAULT_KEEP_KERNELS,
+                   metavar="N", help="non-running kernels to keep besides the "
+                                     "running one (default: %(default)s)")
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        prog="linux-diskspace",
+        description="Fleet disk/inode space discovery and gated reclaim.")
+    sub = ap.add_subparsers(dest="mode", required=True)
+
+    d = sub.add_parser("discover", help="read-only discovery; writes a plan + report")
+    d.add_argument("--hosts", required=True, metavar="PATH")
+    d.add_argument("--threshold", type=int, default=80, metavar="PCT",
+                   help="flag filesystems at or over this used%% (default: %(default)s)")
+    d.add_argument("--inode-threshold", type=int, default=85, metavar="PCT",
+                   help="flag filesystems at or over this inode used%% "
+                        "(default: %(default)s)")
+    d.add_argument("--top", type=int, default=15, metavar="N")
+    d.add_argument("--du-depth", type=int, default=3, metavar="N")
+    d.add_argument("--du-timeout", type=int, default=60, metavar="SECS")
+    d.add_argument("--tmp-max-age-days", type=int, default=None, metavar="D",
+                   help="also propose deleting files under /tmp,/var/tmp older "
+                        "than D days (default: report-only, no delete candidates)")
+    d.add_argument("--out", default="plan.json", metavar="PATH")
+    d.add_argument("--xlsx", default=None, metavar="PATH",
+                   help="Excel report path (default: <out stem>.xlsx)")
+    d.add_argument("--report", default=None, metavar="PATH",
+                   help="plain-text report path (default: <out stem>.txt)")
+    _add_ssh_args(d)
+
+    a = sub.add_parser("apply", help="re-validate and execute an approved plan")
+    a.add_argument("--plan", required=True, metavar="PATH")
+    a.add_argument("--force", action="store_true",
+                   help="accept a plan older than %d days" % MAX_PLAN_AGE_DAYS)
+    a.add_argument("--journal-keep-size", default="100M", metavar="SIZE",
+                   help="journalctl --vacuum-size target (default: %(default)s)")
+    a.add_argument("--results", default="diskspace_results.json", metavar="PATH")
+    a.add_argument("-o", "--output", default="diskspace_apply_report.xlsx",
+                   metavar="PATH")
+    _add_ssh_args(a)
+
+    return ap
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    say("linux-diskspace %s [build %s]" % (__version__, BUILD))
+    if args.mode == "discover":
+        return discover_main(args)
+    return apply_main(args)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

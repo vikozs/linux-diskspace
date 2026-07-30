@@ -1,0 +1,22 @@
+# Run artifacts. These describe your infrastructure and its weaknesses;
+# they must never end up in a repository (see docs/PLAN_SCHEMA.md: Privacy).
+plan.json
+*plan*.json
+!examples/sample_plan.json
+diskspace_results.json
+*results*.json
+*.xlsx
+*.txt
+!examples/*.txt
+!requirements.txt
+hosts.txt
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+.venv/
+venv/

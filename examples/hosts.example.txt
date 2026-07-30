@@ -1,0 +1,13 @@
+# Example host list for linux_diskspace.py
+# One host per line. Blank lines and # comments are ignored.
+#
+# Accepted formats:
+#   host
+#   user@host
+#   host:port
+#   user@host:port        # inline comments allowed
+
+web01.example.com
+admin@db01.example.com
+10.0.0.5:2222
+bastion.example.com        # jump box

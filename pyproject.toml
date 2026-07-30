@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "linux-diskspace"
+version = "1.0.0"
+description = "Agentless SSH fleet disk/inode space discovery and gated reclaim for Linux hosts, exported to Excel."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+authors = [{ name = "Vid Kosir" }]
+keywords = ["linux", "disk-space", "inodes", "cleanup", "ssh", "sysadmin",
+            "fleet", "logrotate", "journald"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Systems Administration",
+    "Topic :: System :: Filesystems",
+]
+dependencies = ["openpyxl>=3.0"]
+
+[project.urls]
+Homepage = "https://github.com/vikozs/linux-diskspace"
+Issues = "https://github.com/vikozs/linux-diskspace/issues"
+
+[project.scripts]
+linux-diskspace = "linux_diskspace:main"
+
+[tool.setuptools]
+py-modules = ["linux_diskspace", "ssh_exec", "xlsx_safe"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
