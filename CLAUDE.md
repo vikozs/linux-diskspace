@@ -4,11 +4,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## State of this repository
 
-This repo is pre-implementation. The only content is `STARTUP.md`, a design
-spec still marked "draft for review." There is no source code, `pyproject.toml`,
-tests, or CI yet. Treat `STARTUP.md` as the authoritative spec: read it in full
-before writing code, and keep it in sync with any design decisions made during
-implementation.
+Implemented: `linux_diskspace.py` (both modes), tests in `tests/`,
+CI. `STARTUP.md` is the original design spec. `README.md` and
+`docs/PLAN_SCHEMA.md` describe what the tool does now; keep them in sync with the
+code.
 
 `STARTUP.md`'s former "Open items for you to confirm" section has been
 resolved (see its "Decisions" section, 2026-07-30): keep current+2 kernels,

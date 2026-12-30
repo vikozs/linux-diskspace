@@ -265,7 +265,10 @@ def test_load_plan_ok(tmp_path):
 
 def test_actionable_candidates_excludes_report_only():
     host = {"candidates": [
-        {"action": "delete"}, {"action": "report_only"}, {"action": "vacuum"},
+        {"class": "tmp", "action": "delete"},
+        {"class": "deleted_open", "action": "report_only"},
+        {"class": "journal", "action": "vacuum"},
+        {"class": "from_the_future", "action": "delete"},
     ]}
     assert len(ds.actionable_candidates(host)) == 2
 
@@ -396,28 +399,61 @@ def test_verify_script_resolves_symlink_before_protected_check(tmp_path):
     assert results["0"]["extra"][0] == posix(target)
 
 
-def test_old_kernel_flow_degrades_gracefully_without_dnf():
-    # This test environment has neither dnf nor rpm -- exactly the "missing
-    # tool" case the remote collector must never treat as fatal.
-    candidates = [
-        {"id": "old_kernel:remove", "class": "old_kernel", "action": "remove",
-         "path": None, "freeable_bytes": None,
-         "detail": {"current": "5.14.0-2.el9",
-                    "installed": ["5.14.0-1.el9", "5.14.0-2.el9"],
-                    "remove_candidates": ["5.14.0-1.el9"], "keep_kernels": 2}},
-    ]
-    indexed = list(enumerate(candidates))
-    rc, vout = run_bash(ds.build_verify_script(indexed))
-    assert rc == 0
-    results = ds.parse_verify_results(vout)
-    assert results["0"]["status"] == "ok"
+def kernel_cand(keep=2):
+    return {"id": "old_kernel:remove", "class": "old_kernel", "action": "remove",
+            "path": None, "freeable_bytes": None, "detail": {"keep_kernels": keep}}
 
-    live = ds.build_live_view(indexed, results)
-    rc, eout = run_bash(ds.build_execute_script(live, "100M"))
-    assert rc == 0
-    outcomes = ds.parse_execute_results(FakeResult(stdout=eout), live)
-    assert outcomes[0]["ok"] is True
-    assert outcomes[0]["removed"] == []
+
+FAKE_DNF = r"""
+have(){ return 0; }
+uname(){ echo "$RUNNING"; }
+# four kernels, newest first; --latest-limit=-N leaves out the newest N
+dnf(){
+  n=0
+  for a in "$@"; do case "$a" in --latest-limit=-*) n=${a##*-};; esac; done
+  for p in kernel-core kernel-modules; do
+    printf '%s\\n' 4 3 2 1 | sed "s/.*/$p-0:5.14.0-&.el9.x86_64/" | tail -n +$((n + 1))
+  done
+}
+""".replace("\\\\n", "\\n")
+
+
+@pytest.mark.parametrize("running,keep,removed", [
+    (4, 2, [1]), (3, 2, [1]), (2, 2, [1]), (1, 2, [2]),
+    (4, 0, [3, 2, 1]), (1, 1, [3, 2]), (4, 3, []), (1, 9, []),
+])
+def test_running_kernel_never_removed_and_n_others_kept(running, keep, removed):
+    script = ds.build_verify_script([(0, kernel_cand())], keep_kernels=keep)
+    # the stubs go in after the script's own have()
+    script = script.replace("old_kernels(){", FAKE_DNF + "old_kernels(){", 1)
+    _, out = run_bash("RUNNING=5.14.0-%d.el9.x86_64+debug\n" % running + script)
+    r = ds.parse_verify_results(out)["0"]
+    if not removed:
+        assert r["status"] == "nothing"
+        return
+    live = ds.build_live_view([(0, kernel_cand())], {"0": r})
+    got = live[0]["_verify"][1].split(",")
+    assert sorted(p for p in got if p) == sorted(
+        "%s-0:5.14.0-%d.el9.x86_64" % (p, n)
+        for p in ("kernel-core", "kernel-modules") for n in removed)
+
+
+def test_kernels_without_dnf_or_with_a_failing_dnf_are_not_offered():
+    script = ds.build_verify_script([(0, kernel_cand())])
+    _, out = run_bash(script)
+    assert ds.parse_verify_results(out)["0"]["status"] == "missing"
+    _, out = run_bash(script.replace(
+        "old_kernels(){", "have(){ return 0; }\ndnf(){ return 1; }\nold_kernels(){", 1))
+    results = ds.parse_verify_results(out)
+    assert results["0"]["status"] == "failed"
+    bad = ds.failed_checks([(0, kernel_cand())], results)
+    assert not bad[0]["ok"] and "dnf could not list" in bad[0]["error"]
+
+
+def test_unusual_package_name_is_refused():
+    results = {"0": {"status": "ok", "extra": ["5.14", "kernel-1,$(id)"]}}
+    assert ds.build_live_view([(0, kernel_cand())], results) == []
+    assert ds.failed_checks([(0, kernel_cand())], results)
 
 
 def test_du_script_and_parse_du_sections_roundtrip(tmp_path):
@@ -614,3 +650,279 @@ def test_sudo_password_run_stages_outside_a_full_tmp(tmp_path, monkeypatch, shm)
     assert ("/dev/shm/.rex_" if shm else "/tmp/.rex_") in seen[1]
     staged = seen[1].split("bash ")[1].split(";")[0]
     assert not os.path.exists(staged)
+
+
+# ---------------------------------------------------------------------------
+# 1.2.0
+# ---------------------------------------------------------------------------
+
+def d_args(*extra):
+    return ds.build_parser().parse_args(["discover", "--hosts", "h", *extra])
+
+
+def test_df_rows_with_spaces_and_read_only_images():
+    rows = ds.parse_df([
+        "Filesystem Type 1B-blocks Used Available Capacity Mounted on",
+        "//nas/my share cifs 100 90 10 90% /mnt/my share",
+        "/dev/loop0 squashfs 100 100 0 100% /snap/x",
+        "overlay overlay 100 95 5 95% /var/lib/containers/x"])
+    assert rows[0]["filesystem"] == "//nas/my share"
+    assert rows[0]["mountpoint"] == "/mnt/my share" and rows[0]["use_pct"] == 90
+    flagged = ds.flag_filesystems(rows, [], 80, 85)
+    assert [f["mountpoint"] for f in flagged] == ["/mnt/my share"]
+
+
+def test_dated_logs_are_rotated_only_when_idle(tmp_path):
+    for name in ("messages-20260710", "app-20260711", "app-123"):
+        (tmp_path / name).write_text("x")
+        if name != "app-20260711":
+            os.utime(tmp_path / name, (1, 1))
+    script = ds.build_phase1_script(None).replace("find /var/log", "find " + posix(tmp_path))
+    rows = ds.parse_sized_list(ds.split_sections(run_bash(script)[1])["rotated_logs"])
+    assert [r["path"] for r in rows] == [posix(tmp_path / "messages-20260710")]
+    live, results = verified(cand(tmp_path / "messages-20260710"),
+                             cand(tmp_path / "app-20260711"))
+    assert len(live) == 1 and results["1"]["status"] == "too_new"
+
+
+def test_kernel_list_falls_back_and_ignores_messages():
+    stub = ("have(){ return 0; }\n"
+            "rpm(){ [ \"$2\" = kernel ] && printf '5.14.0-2.el9.x86_64\\n' && return 0; "
+            "echo 'package kernel-core is not installed'; return 1; }\n")
+    out = run_bash(ds.build_phase1_script(None).replace(
+        "emit kernels_installed", stub + "emit kernels_installed"))[1]
+    assert ds.parse_kernels(ds.split_sections(out)["kernels_installed"]) == \
+        ["5.14.0-2.el9.x86_64"]
+    assert ds.parse_kernels(["package kernel is not installed"]) == []
+
+
+def test_dnf_estimate_counts_only_packages(tmp_path):
+    (tmp_path / "a.rpm").write_text("12345")
+    (tmp_path / "repodata.solv").write_text("x" * 100)
+    script = ds.build_phase1_script(None).replace("/var/cache/dnf", posix(tmp_path))
+    sec = ds.split_sections(run_bash(script)[1])
+    assert ds.parse_single_sized(sec["dnf_cache"]) == 5
+
+
+def host_data(**kw):
+    data = ds.parse_phase1("", d_args())
+    data.update(kw)
+    return data
+
+
+def test_journal_estimate_leaves_out_what_stays():
+    small, big = 50 * 1024 ** 2, 300 * 1024 ** 2
+    assert ds.build_candidates(host_data(journal_usage_bytes=small), d_args()) == []
+    c = ds.build_candidates(host_data(journal_usage_bytes=big), d_args())[0]
+    assert c["freeable_bytes"] == 200 * 1024 ** 2
+    c = ds.build_candidates(host_data(journal_usage_bytes=big),
+                            d_args("--journal-keep-size", "1M"))[0]
+    assert c["freeable_bytes"] == 299 * 1024 ** 2
+
+
+def test_journal_freed_bytes():
+    live = [{"id": "j", "class": "journal", "action": "vacuum", "path": None,
+             "_idx": 0, "_verify": []}]
+    line = "Archived and active journals take up %s in the file system."
+    out = ds.parse_execute_results(FakeResult(
+        stdout="DONE\t0\t0\t%s\t%s\n" % (line % "3.0G", line % "1.0G")), live)
+    assert out[0]["freed_bytes"] == 2 * 1024 ** 3
+
+
+def test_du_by_inodes_and_timeout(tmp_path):
+    (tmp_path / "many").mkdir()
+    for i in range(20):
+        (tmp_path / "many" / str(i)).write_text("")
+    mount = posix(tmp_path)
+    fs = {"mountpoint": mount, "flagged_bytes": False, "flagged_inodes": True,
+          "du_top": [], "du_top_inodes": [], "du_note": None}
+    out = run_bash(ds.build_du_script([], 5, 2, 30, [mount]))[1]
+    ds.add_du([fs], FakeResult(stdout=out))
+    assert {"size_bytes": 21, "path": mount + "/many"} in fs["du_top_inodes"]
+    assert fs["du_top"] == [] and fs["du_note"] is None
+
+    slow = "timeout(){ printf '5\\t%s\\n' /x; return 124; }\n"
+    out = run_bash(slow + ds.build_du_script([], 5, 2, 30, [mount]))[1]
+    ds.add_du([fs], FakeResult(stdout=out))
+    assert fs["du_top_inodes"] == [{"size_bytes": 5, "path": "/x"}]
+    assert "partial" in fs["du_note"]
+    ds.add_du([fs], FakeResult(ok=False, error="timed out"))
+    assert "incomplete: timed out" in fs["du_note"]
+
+
+DISCOVERED = """@@SECTION df_bytes
+Filesystem Type 1B-blocks Used Available Capacity Mounted on
+/dev/sda2 xfs 100 90 10 90% /
+@@SECTION hostname
+web
+@@SECTION tmp_usage
+2048\t/tmp
+@@SECTION rotated_logs
+7\t/var/log/\x9b31m=1+1.gz
+@@SECTION deleted_open
+"""
+
+
+def run_discover(tmp_path, monkeypatch, answer, *extra):
+    (tmp_path / "hosts").write_text("web\ndb\n")
+    seen = []
+
+    def one(host, script, cfg):
+        seen.append(cfg.cmd_timeout)
+        return answer(host, script)
+
+    def fleet(hosts, script, cfg, workers):
+        for h in hosts:
+            res = one(h, script, cfg)
+            res.host = h["target"]
+            yield res
+    monkeypatch.setattr(ds, "run_fleet", fleet)
+    monkeypatch.setattr(ds, "run_one", one)
+    monkeypatch.chdir(tmp_path)
+    rc = ds.main(["discover", "--hosts", "hosts", "--out", "plan.json", *extra])
+    return rc, seen
+
+
+def test_discover_reports_failures_and_keeps_files_private(tmp_path, monkeypatch, capsys):
+    def answer(host, script):
+        if host["target"] == "db":
+            return FakeResult(ok=False, error="no route")
+        return FakeResult(stdout=DISCOVERED if "df_bytes" in script else "")
+    (tmp_path / "plan.json").write_text("old")
+    os.chmod(tmp_path / "plan.json", 0o644)
+    rc, seen = run_discover(tmp_path, monkeypatch, answer, "--du-timeout", "500")
+    assert rc == 3
+    assert seen[-1] >= 500
+    files = [p for p in tmp_path.iterdir() if p.name.startswith("plan")]
+    assert len(files) == 3
+    assert all(p.stat().st_mode & 0o77 == 0 for p in files)
+    text = [p for p in files if p.suffix == ".txt"][0].read_text()
+    assert "/tmp holds" in text and "\x9b" not in text
+    assert "\x9b" not in capsys.readouterr().out
+    import openpyxl
+    book = [p for p in files if p.suffix == ".xlsx"][0]
+    wb = openpyxl.load_workbook(str(book))
+    assert wb["Temporary"]["B2"].value == "/tmp"
+
+
+def test_discover_without_df_output_is_a_failure(tmp_path, monkeypatch):
+    rc, _ = run_discover(tmp_path, monkeypatch, lambda h, s: FakeResult(stdout=""))
+    plan = json.loads((tmp_path / "plan.json").read_text())
+    assert rc == 3 and len(plan["unreachable"]) == 2
+
+
+def write_plan(tmp_path, *hosts, **kw):
+    plan = make_plan(**kw)
+    plan["hosts"] = list(hosts)
+    p = tmp_path / "plan.json"
+    p.write_text(json.dumps(plan))
+    return str(p)
+
+
+def plan_host(*cands, name="h", target=None):
+    return {"host": name, "connect": {"target": target or name},
+            "candidates": list(cands)}
+
+
+@pytest.mark.parametrize("hosts", [
+    [plan_host(name="web", target="db")],
+    [plan_host(), plan_host()],
+    [plan_host(dict(cand("/var/log/a.gz"), action="truncate"))],
+    [plan_host(dict(cand("/var/log/a.log", "current_log"), action="delete"))],
+    [{"host": "h"}],
+    ["h"],
+])
+def test_plan_that_does_not_do_what_it_shows_is_refused(tmp_path, hosts, capsys):
+    path = write_plan(tmp_path, *hosts)
+    assert ds.main(["apply", "--plan", path]) == 2
+    assert "ERROR: " in capsys.readouterr().out
+
+
+def test_plan_age(tmp_path):
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert ds.load_plan(write_plan(tmp_path, generated=now))
+    for bad in ("yesterday", "2999-01-01T00:00:00+00:00"):
+        path = write_plan(tmp_path, generated=bad)
+        with pytest.raises(ds.PlanError):
+            ds.load_plan(path)
+        assert ds.load_plan(path, force=True)
+
+
+def run_apply(tmp_path, monkeypatch, one, *hosts):
+    path = write_plan(tmp_path, *hosts)
+    monkeypatch.setattr("builtins.input", lambda *_: "y")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(ds, "run_one", one)
+    monkeypatch.chdir(tmp_path)
+    rc = ds.main(["apply", "--plan", path, "--results", "r.json", "--output", "r.xlsx"])
+    return rc, json.loads((tmp_path / "r.json").read_text())
+
+
+def test_apply_records_an_unreachable_host(tmp_path, monkeypatch):
+    rc, res = run_apply(tmp_path, monkeypatch,
+                        lambda *a: FakeResult(ok=False, error="no route"),
+                        plan_host(cand("/var/log/a.gz")))
+    assert rc == 3
+    assert res["unreachable"] == [{"host": "h", "error": "no route"}]
+
+
+def test_apply_interrupted_keeps_what_is_known(tmp_path, monkeypatch):
+    f = tmp_path / "a.gz"
+    f.write_text("x")
+    calls = []
+
+    def one(host, script, cfg):
+        calls.append(1)
+        if len(calls) > 1:
+            raise KeyboardInterrupt
+        return FakeResult(stdout=run_bash(script)[1])
+    rc, res = run_apply(tmp_path, monkeypatch, one, plan_host(cand(f)))
+    assert rc == 130
+    assert res["summary"]["failed"] == 1
+    assert "interrupted" in json.dumps(res)
+
+
+def test_apply_success(tmp_path, monkeypatch):
+    f = tmp_path / "a.gz"
+    f.write_text("12345")
+    rc, res = run_apply(tmp_path, monkeypatch, lambda h, s, c: FakeResult(
+        stdout=run_bash(s)[1]), plan_host(cand(f)))
+    assert rc == 0 and not f.exists()
+    assert res["summary"]["freed_bytes"] == 5 and res["summary"]["applied"] == 1
+    assert (tmp_path / "r.json").stat().st_mode & 0o77 == 0
+
+
+def test_missing_file_is_an_error_message_not_a_traceback(tmp_path, capsys):
+    assert ds.main(["discover", "--hosts", str(tmp_path / "none")]) == 2
+    assert ds.main(["apply", "--plan", str(tmp_path / "none")]) == 2
+    assert capsys.readouterr().out.count("ERROR: ") == 2
+
+
+# --- shared helpers ---------------------------------------------------------
+
+def test_host_list_ipv6_and_refused_names(tmp_path):
+    import ssh_exec
+    p = tmp_path / "h"
+    p.write_text("[fd00::1]:2222\nroot@fd00::2\nweb:22 # note\n-oProxyCommand=x\n")
+    hosts = ssh_exec.parse_hosts(str(p))
+    assert [(h["target"], h["user"], h["port"]) for h in hosts[:3]] == [
+        ("fd00::1", None, "2222"), ("fd00::2", "root", None), ("web", None, "22")]
+    assert ssh_exec.host_label(hosts[0]) == "[fd00::1]:2222"
+    res = ssh_exec.run_one(hosts[3], "true", ssh_exec.SSHConfig(user="u"))
+    assert not res.ok and "refused" in res.error
+
+
+def test_caller_ssh_options_come_first():
+    import ssh_exec
+    cmd = ssh_exec._base_cmd({"target": "h"}, ssh_exec.SSHConfig(
+        ssh_opts=["ConnectTimeout=30"]))
+    assert cmd[1:3] == ["-o", "ConnectTimeout=30"]
+
+
+def test_verify_sees_formulas_with_attributes(tmp_path):
+    import zipfile
+    import xlsx_safe
+    p = tmp_path / "f.xlsx"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("xl/worksheets/sheet1.xml", '<c><f t="array" ref="A1">1</f></c>')
+    assert xlsx_safe.verify(str(p)) == {"xl/worksheets/sheet1.xml": 1}
