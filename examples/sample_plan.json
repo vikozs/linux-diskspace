@@ -1,6 +1,6 @@
 {
   "schema": "linux-diskspace.reclaim-plan",
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "generated": "2026-01-01T00:00:00+00:00",
   "generator": { "tool": "linux-diskspace", "version": "1.0.0", "build": "2026-07-30.initial" },
   "params": {
@@ -10,6 +10,7 @@
     "du_depth": 3,
     "du_timeout": 60,
     "keep_kernels": 2,
+    "journal_keep_size": "100M",
     "tmp_max_age_days": null
   },
   "summary": {

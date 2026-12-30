@@ -77,15 +77,19 @@ this one is disk space, not configuration.
 - Host list from a text file: blank lines and `#` comments skipped, same
   format as linux-audit/linux-harden.
 - `df -PT -B1` (bytes) and `df -PTi` (inodes) per real filesystem. Pseudo
-  filesystems (`tmpfs`, `proc`, `cgroup`, ...) are excluded. Byte exhaustion
+  filesystems (`tmpfs`, `proc`, `overlay`, ...) and read-only images
+  (`squashfs`, `iso9660`) are excluded. Byte exhaustion
   and inode exhaustion are flagged **independently** — a filesystem can be
   fine on bytes and full on inodes, or vice versa.
 - `du -x` top-N, depth-capped, timeout-guarded — but **only on filesystems
   already flagged** by the `df` pass. Discovery runs in two phases per host
-  so a healthy filesystem never pays for a `du` walk it doesn't need.
+  so a healthy filesystem never pays for a `du` walk it doesn't need. A
+  filesystem short of inodes is listed by number of files (`du --inodes`), and
+  a `du` that ran out of time is marked as partial.
 - Known-culprit scan: current logs under `/var/log` (truncate candidates),
-  already-rotated/compressed logs (`.gz`, `.xz`, `.bz2`, `.old`, `.N` —
-  delete candidates), journald disk usage, `/var/cache/dnf` size, core dumps,
+  already-rotated/compressed logs (`.gz`, `.xz`, `.bz2`, `.old`, `.N`, and
+  dated names such as `messages-20260710` that have been idle for an hour;
+  delete candidates), journald disk usage, packages in `/var/cache/dnf`, core dumps,
   installed vs. running kernels.
 - `lsof +L1` for deleted-but-open files — the "`df` full, `du` empty" case: a
   process holds a deleted file open, so the blocks are never freed by
@@ -99,13 +103,13 @@ this one is disk space, not configuration.
 | Class | Action | Why |
 |---|---|---|
 | Current logs (`/var/log/*.log`, `messages`, `secure`, `cron`, `maillog`) | `truncate` | A daemon holds these open; deleting frees nothing until it reopens the file, and can break logging. Truncating in place frees the space immediately. |
-| Rotated/compressed logs (`.gz`, `.xz`, `.bz2`, `.old`, `.N`) | `delete` | Nothing holds these open; usually the biggest easy win. |
+| Rotated/compressed logs (`.gz`, `.xz`, `.bz2`, `.old`, `.N`, `-YYYYMMDD`) | `delete` | Nothing holds these open; usually the biggest easy win. |
 | journald | `vacuum` | Never touches journal files directly — runs `journalctl --vacuum-size=<SIZE>` (`--journal-keep-size`, default `100M`). |
 | Package cache (`/var/cache/dnf`) | `clean` | `dnf clean packages`; fully regenerable. |
-| Old kernels | `remove` | Via `dnf` only, re-derived live at apply time. Keeps the running kernel plus `--keep-kernels` others (default `2`). |
+| Old kernels | `remove` | Via `dnf` only, re-derived live at apply time. Keeps the running kernel plus `--keep-kernels` others (default `2`). Not offered if `dnf` cannot list them. |
 | Core dumps | `delete` | Regenerable, often large. |
 | `/tmp`, `/var/tmp` | report-only by default; opt-in age-based `delete` | Active processes may use these. Pass `--tmp-max-age-days D` at discover time to propose deleting files older than `D` days; re-checked for age again at apply time. |
-| App logs outside `/var/log` | report only | Too application-specific for a generic rule. |
+| App logs outside `/var/log` | none | Not looked for; they show up only in the `du` list of a full filesystem. |
 | Deleted-open files | report only | Truncating a live process's open fd can corrupt its output. Process + PID are named; the operator decides. |
 
 Rules that apply regardless of class:
@@ -179,27 +183,42 @@ Per host, after live re-validation:
 web01.example.com:
   [current_log] truncate /var/log/app/access.log  3.0G
   [rotated_log] delete   /var/log/messages-20260710.gz  40.0M
-  [journal]    vacuum   current usage: 512.0M in the file system.
-  [dnf_cache]  clean    /var/cache/dnf  1.0G
-  [old_kernel] remove   running=5.14.0-427.31.1.el9_4.x86_64  remove=(none)
+  [journal]    vacuum   to 100M, now 512.0M
+  [dnf_cache]  clean    packages in /var/cache/dnf  1.0G
 Apply 4 action(s) on web01.example.com? [y/N/q]
 ```
 
 - `y` applies every listed action on that host; `N` (default) skips the
   host; `q` stops the whole run without touching any host, also those already
   approved.
-- Anything that failed re-validation (path missing, now protected, or —
-  for `/tmp`/`/var/tmp` candidates — no longer old enough) is silently
-  dropped from the list rather than shown as a false promise.
+- Anything that failed re-validation (path missing, now protected, or, for
+  `/tmp`/`/var/tmp` candidates, no longer old enough) is dropped from the list
+  rather than shown as a false promise. A check that could not be made, such as
+  a failing `dnf`, is reported and recorded as a failure.
+- A plan is refused when an action does not belong to its class, or when a host
+  would connect to something other than the name shown.
 
 ## Outputs
 
 - **`discover`**: plan JSON (the interface `apply` consumes — see
   [`docs/PLAN_SCHEMA.md`](docs/PLAN_SCHEMA.md)), an Excel report
-  (`Summary`/`Filesystems`/`Candidates`/`Unreachable` sheets), and a
+  (`Summary`/`Filesystems`/`Candidates`/`Temporary`/`Unreachable` sheets), and a
   plain-text per-host summary.
 - **`apply`**: a results JSON and an Excel report of what was applied, what
-  failed, and actual bytes freed.
+  failed, which hosts could not be reached, and actual bytes freed (not
+  measured for kernels). The JSON is written before the first change and after
+  every host, so an interrupted run leaves a record.
+
+All of these files are readable by their owner only.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Everything asked for was done (also when nothing was approved). |
+| `2` | Nothing was done: bad command line, unreadable file or refused plan. |
+| `3` | Incomplete: a host was unreachable, or a check or an action failed. |
+| `130` | Interrupted. |
 
 ## Command-line options
 
@@ -211,10 +230,10 @@ for the full list. The options that shape behaviour most:
 | `--threshold`, `--inode-threshold` | discover | Flag a filesystem at or over this used% (default `80`) / inode used% (default `85`). |
 | `--top`, `--du-depth`, `--du-timeout` | discover | `du` top-N, max depth, and per-filesystem timeout. |
 | `--tmp-max-age-days` | discover | Opt-in: propose deleting `/tmp`/`/var/tmp` files older than `D` days. Omit for report-only. |
-| `--keep-kernels` | both | Non-running kernels to keep besides the running one (default `2`). |
-| `--journal-keep-size` | apply | `journalctl --vacuum-size` target (default `100M`). |
+| `--keep-kernels` | both | Non-running kernels to keep besides the running one (default `2`; `apply` uses the plan's number unless given). |
+| `--journal-keep-size` | both | `journalctl --vacuum-size` target (default `100M`; `apply` uses the plan's size unless given). |
 | `--exec-timeout` | apply | Time one host may take to reclaim, in seconds (default `1800`). |
-| `--force` | apply | Accept a plan older than 7 days. |
+| `--force` | apply | Accept a plan older than 7 days, or one without a usable date. |
 | `--workers` | both | Parallel hosts (default `8`). |
 
 ## Limitations

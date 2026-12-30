@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-24.04  # newer images no longer offer Python 3.9
@@ -14,6 +17,8 @@ jobs:
         python-version: ["3.9", "3.10", "3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -27,4 +32,5 @@ jobs:
         run: pytest -q
       - name: Smoke test (apply refuses a stale plan without --force)
         run: |
-          ! echo n | python linux_diskspace.py apply --plan examples/sample_plan.json
+          out=$(python linux_diskspace.py apply --plan examples/sample_plan.json </dev/null) && exit 1
+          echo "$out" | grep 'days old'

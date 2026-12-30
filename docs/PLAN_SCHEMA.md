@@ -14,7 +14,7 @@ python3 linux_diskspace.py discover --hosts hosts.txt --out plan.json
 ```
 
 - **Schema:** `linux-diskspace.reclaim-plan`
-- **Version:** `1.0`
+- **Version:** `1.1` (1.1 added `du_top_inodes`, `du_note` and the `journal` detail)
 
 ## Contract
 
@@ -44,7 +44,7 @@ Consumers **must**:
 | `schema_version` | string | `major.minor`. |
 | `generated` | string | ISO 8601 with timezone offset. |
 | `generator` | object | `{tool, version, build}`. |
-| `params` | object | The discover options the plan was produced with: `threshold`, `inode_threshold`, `top`, `du_depth`, `du_timeout`, `keep_kernels`, `tmp_max_age_days`. |
+| `params` | object | The discover options the plan was produced with: `threshold`, `inode_threshold`, `top`, `du_depth`, `du_timeout`, `keep_kernels`, `journal_keep_size`, `tmp_max_age_days`. |
 | `summary` | object | `hosts_total`, `hosts_ok`, `hosts_unreachable`, `filesystems_flagged`, `candidates`, `freeable_bytes_estimate`. |
 | `hosts` | object[] | One entry per reachable host. |
 | `unreachable` | object[] | `{host, error}` for hosts that failed to collect; keeps the fleet view complete. |
@@ -54,7 +54,7 @@ Consumers **must**:
 | Field | Type | Notes |
 |---|---|---|
 | `host` | string | The connection target label (`user@host:port` form as applicable). |
-| `connect` | object | `{target, user, port}` — what `apply` reconnects with. Not itself sensitive; no passwords are ever stored here. |
+| `connect` | object | `{target, user, port}` — what `apply` reconnects with. Not itself sensitive; no passwords are ever stored here. `host` must be the label of this target, and unique; `apply` refuses the plan otherwise. |
 | `hostname` | string | FQDN as reported by the host itself. |
 | `filesystems` | object[] | One entry per real (non-pseudo) filesystem — see below. |
 | `kernel_current` | string | Running kernel (`uname -r`). |
@@ -66,11 +66,13 @@ Consumers **must**:
 
 | Field | Notes |
 |---|---|
-| `mountpoint`, `fstype`, `filesystem` | As reported by `df -PT`. Pseudo filesystems (`tmpfs`, `proc`, `overlay` cgroup mounts, etc.) are excluded entirely. |
+| `mountpoint`, `fstype`, `filesystem` | As reported by `df -PT`. Pseudo filesystems (`tmpfs`, `proc`, `overlay`, etc.) and read-only images are excluded entirely. |
 | `size_bytes`, `used_bytes`, `avail_bytes`, `use_pct` | Byte-level usage. |
 | `inode_use_pct` | From `df -PTi`. Inode exhaustion is a **separate** failure mode from byte exhaustion — `flagged_bytes` and `flagged_inodes` are independent booleans. |
 | `flagged` | `flagged_bytes or flagged_inodes`. |
 | `du_top` | `[{path, size_bytes}, ...]`, largest first. Only populated for flagged filesystems — `du -x` (single-filesystem, depth-capped, timeout-guarded) is not run against healthy ones. |
+| `du_top_inodes` | The same shape, where `size_bytes` is the **number of files**. Only for filesystems flagged by inodes. |
+| `du_note` | Why the lists are partial (`du` ran out of time or the connection failed), else `null`. |
 
 ## Reclaim candidate
 
@@ -96,24 +98,25 @@ Consumers **must**:
 
 ## Classes and actions
 
+Each class has exactly one action. `apply` refuses a plan where they do not match.
+
 | `class` | `action` | `detail` | Notes |
 |---|---|---|---|
 | `current_log` | `truncate` | — | `/var/log/*.log`, `messages`, `secure`, `cron`, `maillog`, `boot.log`. A daemon holds these open; `apply` uses `truncate -s 0` in place, never delete-and-recreate. |
-| `rotated_log` | `delete` | — | Already-rotated/compressed logs (`.gz`, `.xz`, `.bz2`, `.old`, `.N`). Nothing holds these open. |
+| `rotated_log` | `delete` | — | Already-rotated/compressed logs (`.gz`, `.xz`, `.bz2`, `.old`, `.N`), and dated names (`messages-20260710`) not written to for an hour. Nothing holds these open. |
 | `coredump` | `delete` | — | `/var/lib/systemd/coredump`, `/var/crash`. |
 | `tmp` | `delete` | `{min_age_days}` | Only present when discover was run with `--tmp-max-age-days`. Re-checked for age again at apply time, not just existence. |
-| `journal` | `vacuum` | — | Never touches journal files directly; `apply` runs `journalctl --vacuum-size=<SIZE>` (`--journal-keep-size`, default `100M`). |
-| `dnf_cache` | `clean` | — | `/var/cache/dnf`; `apply` runs `dnf clean packages`. |
+| `journal` | `vacuum` | `{usage_bytes, keep_size}` | Never touches journal files directly; `apply` runs `journalctl --vacuum-size=<SIZE>` (`--journal-keep-size`, default `100M`). |
+| `dnf_cache` | `clean` | — | `/var/cache/dnf`; `apply` runs `dnf clean packages`. Only the packages are counted, as the metadata stays. |
 | `old_kernel` | `remove` | `{current, installed, remove_candidates, keep_kernels}` | `apply` does **not** trust `remove_candidates` — it re-runs `dnf repoquery --installonly --latest-limit=-N` live and removes whatever that returns *now*, keeping the running kernel plus `keep_kernels` others. Never removed via direct file deletion. |
 | `deleted_open` | `report_only` | `{command, pid}` | A process holds a deleted file open (`lsof +L1`); the "df full, du empty" case. Never acted on — restarting the process or truncating `/proc/PID/fd/N` are both delicate and host-specific. |
 
-Not represented as candidates at all (reported only, in the Excel/text
-report, never structured as an action a consumer could apply):
+Not covered at all:
 
 - ext4 reserved-block headroom (root's 5% reserve can show 100% to a
-  non-root writer). RHEL 9 root is xfs by default; only relevant for ext4
-  mounts.
+  non-root writer).
 - App logs outside `/var/log`: too application-specific for a generic rule.
+  They show up only as part of `du_top`.
 
 ## Worked example
 
