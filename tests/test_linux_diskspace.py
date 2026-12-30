@@ -30,6 +30,13 @@ def run_bash(script):
     return r.returncode, r.stdout
 
 
+@pytest.fixture(autouse=True)
+def allow_tmp_path(tmp_path, monkeypatch):
+    """Let every file class live in the test's scratch directory."""
+    monkeypatch.setattr(ds, "CLASS_ROOTS",
+                        {k: v + (posix(tmp_path),) for k, v in ds.CLASS_ROOTS.items()})
+
+
 def posix(path):
     """Path fed to a bash script under test. On Windows/Git-Bash, MSYS tools
     accept the `C:/...` forward-slash form but not backslashes."""
@@ -424,3 +431,186 @@ def test_du_script_and_parse_du_sections_roundtrip(tmp_path):
     du = ds.parse_du_sections(out)
     assert posix(tmp_path) in du
     assert any(e["path"] == posix(tmp_path) for e in du[posix(tmp_path)])
+
+
+# ---------------------------------------------------------------------------
+# apply safety: hostile names, edited plans, swapped paths, lost connections
+# ---------------------------------------------------------------------------
+
+def cand(path, cls="rotated_log", **detail):
+    return {"id": "x", "class": cls,
+            "action": "truncate" if cls == "current_log" else "delete",
+            "path": posix(path), "freeable_bytes": 1, "detail": detail}
+
+
+def verified(*cands):
+    indexed = list(enumerate(cands))
+    _, out = run_bash(ds.build_verify_script(indexed))
+    results = ds.parse_verify_results(out)
+    return ds.build_live_view(indexed, results), results
+
+
+def execute(live):
+    _, out = run_bash(ds.build_execute_script(live, "100M"))
+    return ds.parse_execute_results(FakeResult(stdout=out), live)
+
+
+def test_phase1_succeeds_without_optional_tools():
+    rc, out = run_bash("lsof(){ return 1; }\nhave(){ return 1; }\n"
+                       + ds.build_phase1_script(None))
+    assert rc == 0 and "@@SECTION deleted_open" in out
+
+
+def test_phase1_skips_names_with_control_characters(tmp_path):
+    evil = tmp_path / "a\n999\t"
+    (evil / "srv").mkdir(parents=True)
+    (evil / "srv" / "db.old").write_text("x")
+    (tmp_path / "tab\tx.gz").write_text("x")
+    (tmp_path / "caf\u00e9.gz").write_text("x")
+    script = ds.build_phase1_script(None).replace("find /var/log", "find " + posix(tmp_path))
+    _, out = run_bash(script)
+    rows = ds.parse_sized_list(ds.split_sections(out)["rotated_logs"])
+    assert [r["path"] for r in rows] == [posix(tmp_path / "caf\u00e9.gz")]
+
+
+@pytest.mark.parametrize("bad", [
+    cand("/tmp/a", "tmp", min_age_days="0; id; true"),
+    cand("/tmp/a", "tmp", min_age_days=True),
+    cand("/tmp/a", "tmp", min_age_days=-1),
+    cand("/tmp/a", "tmp"),
+    cand("/var/log/a\tb.gz"),
+    cand("relative.gz"),
+    {"id": "k", "class": "old_kernel", "action": "remove",
+     "detail": {"keep_kernels": "1; id"}},
+])
+def test_load_plan_rejects_unsafe_candidates(tmp_path, bad):
+    plan = make_plan()
+    plan["hosts"] = [{"host": "h", "connect": {"target": "h"}, "candidates": [bad]}]
+    p = tmp_path / "plan.json"
+    p.write_text(json.dumps(plan))
+    with pytest.raises(ds.PlanError):
+        ds.load_plan(str(p))
+
+
+def test_verify_refuses_a_path_outside_the_class_roots(tmp_path, monkeypatch):
+    f = tmp_path / "db.sqlite"
+    f.write_text("x")
+    monkeypatch.setattr(ds, "CLASS_ROOTS", {"rotated_log": ("/var/log",)})
+    live, results = verified(cand(f))
+    assert live == [] and results["0"]["status"] == "outside"
+
+
+@pytest.mark.parametrize("cls", ["rotated_log", "current_log"])
+def test_parent_swapped_for_a_symlink_after_confirmation(tmp_path, cls):
+    work, victim = tmp_path / "work", tmp_path / "victim"
+    work.mkdir()
+    victim.mkdir()
+    (work / "passwd").write_text("old")
+    live, _ = verified(cand(work / "passwd", cls))
+    (victim / "passwd").write_text("precious")
+    work.rename(tmp_path / "moved")
+    work.symlink_to(victim)
+    out = execute(live)
+    assert (victim / "passwd").read_text() == "precious"
+    assert out[0]["ok"] is False and "changed" in out[0]["error"]
+
+
+def test_log_swapped_for_a_symlink_after_confirmation(tmp_path):
+    log, victim = tmp_path / "app.log", tmp_path / "shadow"
+    log.write_text("log")
+    victim.write_text("precious")
+    live, _ = verified(cand(log, "current_log"))
+    log.unlink()
+    log.symlink_to(victim)
+    assert execute(live)[0]["ok"] is False
+    assert victim.read_text() == "precious"
+
+
+def test_file_replaced_after_confirmation_is_not_deleted(tmp_path):
+    f = tmp_path / "app.log.1"
+    f.write_text("old")
+    live, _ = verified(cand(f))
+    new = tmp_path / "new"
+    new.write_text("a newer rotation")
+    new.rename(f)
+    assert execute(live)[0]["ok"] is False
+    assert f.read_text() == "a newer rotation"
+
+
+def test_live_log_may_grow_between_confirmation_and_truncate(tmp_path):
+    f = tmp_path / "app.log"
+    f.write_text("x")
+    live, _ = verified(cand(f, "current_log"))
+    with open(str(f), "a") as fh:
+        fh.write("y" * 10)
+    assert execute(live)[0]["ok"] is True
+    assert f.stat().st_size == 0
+
+
+def test_awkward_but_legal_names(tmp_path):
+    names = ["-rf.gz", "a b'c\".gz", "$(touch pwned).gz", "*.gz"]
+    for n in names + ["keep.gz"]:
+        (tmp_path / n).write_text("x")
+    live, _ = verified(*[cand(tmp_path / n) for n in names])
+    assert all(o["ok"] for o in execute(live))
+    assert [p.name for p in tmp_path.iterdir()] == ["keep.gz"]
+
+
+def test_partial_results_survive_a_timeout():
+    live = [dict(cand("/var/log/%d.gz" % i), _idx=i, _verify=["x"]) for i in (0, 1)]
+    out = ds.parse_execute_results(
+        FakeResult(ok=False, stdout="DONE\t0\t0\t50\t0\n",
+                   error="timed out after 120s"), live)
+    assert out[0]["ok"] is True and out[0]["freed_bytes"] == 50
+    assert out[1]["ok"] is False
+    assert out[1]["error"] == "outcome unknown: timed out after 120s"
+
+
+def test_q_makes_no_changes_even_on_approved_hosts(tmp_path, monkeypatch):
+    files = [tmp_path / "a.gz", tmp_path / "b.gz"]
+    plan = make_plan()
+    for i, f in enumerate(files):
+        f.write_text("x")
+        plan["hosts"].append({"host": "h%d" % i, "connect": {"target": "h%d" % i},
+                              "candidates": [cand(f)]})
+    p = tmp_path / "plan.json"
+    p.write_text(json.dumps(plan))
+    answers = iter(["y", "q"])
+    monkeypatch.setattr("builtins.input", lambda *_: next(answers))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(ds, "run_one", lambda host, script, cfg: FakeResult(
+        stdout=run_bash(script)[1]))
+    args = ds.build_parser().parse_args(["apply", "--plan", str(p)])
+    assert ds.apply_main(args) == 0
+    assert all(f.exists() for f in files)
+
+
+@pytest.mark.parametrize("shm", [True, False])
+def test_sudo_password_run_stages_outside_a_full_tmp(tmp_path, monkeypatch, shm):
+    import ssh_exec
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "sudo").write_text('#!/bin/sh\nread pw\n[ "$pw" = secret ] || exit 1\n'
+                                 'shift 3\nexec "$@"\n')
+    (bindir / "sudo").chmod(0o755)
+    monkeypatch.setenv("PATH", "%s:%s" % (bindir, os.environ["PATH"]))
+    seen = []
+
+    def fake_base(host, cfg):
+        return [BASH, "-c"]
+    real = ssh_exec._exec
+
+    def spy(cmd, data, timeout, env):
+        if not shm:
+            cmd = cmd[:-1] + [cmd[-1].replace("d=/dev/shm", "d=/nonexistent")]
+        seen.append(cmd[-1])
+        return real(cmd, data, timeout, env)
+    monkeypatch.setattr(ssh_exec, "_base_cmd", fake_base)
+    monkeypatch.setattr(ssh_exec, "_exec", spy)
+    cfg = ssh_exec.SSHConfig()
+    cfg.sudo_pass = "secret"
+    res = ssh_exec.run_one({"target": "h"}, "echo hello", cfg)
+    assert res.ok and res.stdout.strip() == "hello"
+    assert ("/dev/shm/.rex_" if shm else "/tmp/.rex_") in seen[1]
+    staged = seen[1].split("bash ")[1].split(";")[0]
+    assert not os.path.exists(staged)

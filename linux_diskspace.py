@@ -30,6 +30,7 @@ hosts.txt format (one per line; blank lines and #comments ignored):
 """
 
 import argparse
+import copy
 import json
 import os
 import re
@@ -39,8 +40,8 @@ from datetime import datetime, timezone
 
 from ssh_exec import SSHConfig, parse_hosts, run_fleet, run_one, host_label
 
-__version__ = "1.0.0"
-BUILD = "2026-07-30.initial"
+__version__ = "1.1.0"
+BUILD = "2026-12-30.1.1.0"
 
 SCHEMA = "linux-diskspace.reclaim-plan"
 SCHEMA_MAJOR = 1
@@ -74,6 +75,17 @@ PROTECTED_PREFIXES = (
     "/var/lib/mysql", "/var/lib/pgsql", "/var/lib/docker",
     "/var/lib/containers", "/var/lib/libvirt",
 )
+
+
+# Where each file class may live. apply refuses anything outside, so an edited
+# plan or a forged listing cannot point an action at an unrelated file.
+CLASS_ROOTS = {
+    "current_log": ("/var/log",),
+    "rotated_log": ("/var/log",),
+    "coredump": ("/var/lib/systemd/coredump", "/var/crash"),
+    "tmp": ("/tmp", "/var/tmp"),
+}
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def say(*a, **kw):
@@ -131,6 +143,8 @@ def is_protected(path):
 # across hosts except for the optional /tmp,/var/tmp age-based scan, so it is
 # built once and run via ssh_exec.run_fleet like any other single script.
 # Kept as a plain string (not an f-string) so $ and () are left intact.
+# File names holding control characters are skipped: any local user can create
+# them, and a newline in a name would otherwise forge records in this output.
 # ----------------------------------------------------------------------------
 _DISCOVER_PHASE1_BASE = r'''
 export LC_ALL=C
@@ -159,13 +173,13 @@ emit dnf_cache
 [ -d /var/cache/dnf ] && du -sb /var/cache/dnf 2>/dev/null
 
 emit coredumps
-find /var/lib/systemd/coredump /var/crash -xdev -type f -printf '%s\t%p\n' 2>/dev/null
+find /var/lib/systemd/coredump /var/crash -xdev -type f ! -path '*[[:cntrl:]]*' -printf '%s\t%p\n' 2>/dev/null
 
 emit rotated_logs
-find /var/log -xdev -type f \( -name '*.gz' -o -name '*.xz' -o -name '*.bz2' -o -name '*.old' -o -regex '.*\.[0-9]+' \) -printf '%s\t%p\n' 2>/dev/null
+find /var/log -xdev -type f \( -name '*.gz' -o -name '*.xz' -o -name '*.bz2' -o -name '*.old' -o -regex '.*\.[0-9]+' \) ! -path '*[[:cntrl:]]*' -printf '%s\t%p\n' 2>/dev/null
 
 emit current_logs
-find /var/log -xdev -maxdepth 2 -type f \( -name '*.log' -o -name messages -o -name secure -o -name cron -o -name maillog -o -name boot.log \) -printf '%s\t%p\n' 2>/dev/null
+find /var/log -xdev -maxdepth 2 -type f \( -name '*.log' -o -name messages -o -name secure -o -name cron -o -name maillog -o -name boot.log \) ! -path '*[[:cntrl:]]*' -printf '%s\t%p\n' 2>/dev/null
 
 emit tmp_usage
 du -sb /tmp /var/tmp 2>/dev/null
@@ -180,10 +194,11 @@ def build_phase1_script(tmp_max_age_days):
     if tmp_max_age_days is not None:
         extra = (
             "\nemit tmp_old_files\n"
-            "find /tmp /var/tmp -xdev -type f -mtime +" + str(tmp_max_age_days) +
-            r" -printf '%s\t%p\n' 2>/dev/null" + "\n"
+            "find /tmp /var/tmp -xdev -type f -mtime +%d" % tmp_max_age_days +
+            r" ! -path '*[[:cntrl:]]*' -printf '%s\t%p\n' 2>/dev/null" + "\n"
         )
-    return _DISCOVER_PHASE1_BASE + extra
+    # A missing optional tool in the last section must not fail the host.
+    return _DISCOVER_PHASE1_BASE + extra + "\nexit 0\n"
 
 
 def build_du_script(mounts, top, depth, timeout):
@@ -206,7 +221,7 @@ _SECTION_RE = re.compile(r'^@@SECTION (.+)$')
 def split_sections(raw):
     sections = {}
     cur = None
-    for line in raw.splitlines():
+    for line in raw.split("\n"):        # splitlines() also breaks on \f, U+0085...
         m = _SECTION_RE.match(line)
         if m:
             cur = m.group(1)
@@ -681,7 +696,34 @@ def load_plan(path, force=False, now=None):
     if age is not None and age > MAX_PLAN_AGE_DAYS and not force:
         raise PlanError("plan is %.1f days old (> %d); rerun discover or pass "
                         "--force" % (age, MAX_PLAN_AGE_DAYS))
+    for h in plan.get("hosts", []):
+        if str((h.get("connect") or {}).get("target", "")).startswith("-"):
+            raise PlanError("invalid host in plan: %r" % h["connect"]["target"])
+        for c in h.get("candidates", []):
+            _check_candidate(c)
     return plan
+
+
+def _check_candidate(c):
+    """Reject plan values that would end up in a root shell script unchecked."""
+    def count(name):
+        v = (c.get("detail") or {}).get(name)
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise PlanError("candidate %r: %s must be a whole number, got %r"
+                            % (c.get("id"), name, v))
+
+    cls = c.get("class")
+    if c.get("action") not in ACTIONABLE:
+        return
+    if cls in CLASS_ROOTS:
+        path = c.get("path")
+        if (not isinstance(path, str) or not path.startswith("/")
+                or _CONTROL_RE.search(path)):
+            raise PlanError("candidate %r: invalid path" % c.get("id"))
+    if cls == "tmp":
+        count("min_age_days")
+    if cls == "old_kernel":
+        count("keep_kernels")
 
 
 def plan_age_days(generated, now=None):
@@ -714,7 +756,23 @@ def _protected_prefix_bash():
         "  return 1",
         "}",
         "have(){ command -v \"$1\" >/dev/null 2>&1; }",
+        # in_roots PATH ROOT...: PATH must sit below one of the resolved roots
+        "in_roots(){",
+        "  local p=\"$1\" r; shift",
+        "  for r in \"$@\"; do",
+        "    r=$(realpath -e -- \"$r\" 2>/dev/null) || continue",
+        "    case \"$p\" in \"$r\"/*) return 0 ;; esac",
+        "  done",
+        "  return 1",
+        "}",
     ]
+
+
+# What must still match between the operator's confirmation and the action. A
+# live log keeps growing, so only its inode counts; anything deleted must be the
+# very same, unmodified file.
+_IDENTITY = {"current_log": "%d:%i", "rotated_log": "%d:%i:%Y",
+             "coredump": "%d:%i:%Y", "tmp": "%d:%i:%Y"}
 
 
 def build_verify_script(indexed_candidates):
@@ -732,20 +790,28 @@ def build_verify_script(indexed_candidates):
             lines.append("  printf 'RESULT\\t" + tag + "\\tmissing\\n'")
             lines.append("elif is_protected \"$rp\"; then")
             lines.append("  printf 'RESULT\\t" + tag + "\\tprotected\\t%s\\n' \"$rp\"")
+            roots = " ".join(sh_quote(r) for r in CLASS_ROOTS[cls])
+            lines.append("elif ! in_roots \"$rp\" " + roots + "; then")
+            lines.append("  printf 'RESULT\\t" + tag + "\\toutside\\n'")
+            lines.append("elif case \"$rp\" in *[[:cntrl:]]*) true ;; "
+                         "*) false ;; esac; then")
+            lines.append("  printf 'RESULT\\t" + tag + "\\tbad_name\\n'")
             lines.append("else")
             lines.append("  sz=$(stat -c %s -- \"$rp\" 2>/dev/null)")
+            lines.append("  id=$(stat -c %s -- \"$rp\" 2>/dev/null)"
+                         % _IDENTITY[cls])
             if cls == "tmp":
-                min_age = c["detail"]["min_age_days"]
+                min_age = int(c["detail"]["min_age_days"])
                 lines.append("  if [ -z \"$(find \"$rp\" -maxdepth 0 -mtime +" +
                              str(min_age) + " 2>/dev/null)\" ]; then")
                 lines.append("    printf 'RESULT\\t" + tag + "\\ttoo_new\\t%s\\n' \"$rp\"")
                 lines.append("  else")
                 lines.append("    printf 'RESULT\\t" + tag +
-                             "\\tok\\t%s\\t%s\\n' \"$rp\" \"$sz\"")
+                             "\\tok\\t%s\\t%s\\t%s\\n' \"$rp\" \"$sz\" \"$id\"")
                 lines.append("  fi")
             else:
                 lines.append("  printf 'RESULT\\t" + tag +
-                             "\\tok\\t%s\\t%s\\n' \"$rp\" \"$sz\"")
+                             "\\tok\\t%s\\t%s\\t%s\\n' \"$rp\" \"$sz\" \"$id\"")
             lines.append("fi")
         elif cls == "journal":
             lines.append("if have journalctl; then")
@@ -762,7 +828,7 @@ def build_verify_script(indexed_candidates):
             lines.append("  printf 'RESULT\\t" + tag + "\\tmissing\\n'")
             lines.append("fi")
         elif cls == "old_kernel":
-            keep_total = 1 + c["detail"]["keep_kernels"]
+            keep_total = 1 + int(c["detail"]["keep_kernels"])
             lines.append("cur=$(uname -r)")
             lines.append("rem=$(have dnf && dnf repoquery --installonly "
                          "--latest-limit=-" + str(keep_total) +
@@ -777,7 +843,7 @@ def build_verify_script(indexed_candidates):
 
 def parse_verify_results(raw):
     out = {}
-    for ln in raw.splitlines():
+    for ln in raw.split("\n"):
         if not ln.startswith("RESULT\t"):
             continue
         parts = ln.split("\t")
@@ -824,30 +890,42 @@ def show_host_candidates(host, live):
 def build_execute_script(live, journal_keep_size):
     lines = ["export LC_ALL=C"] + _protected_prefix_bash()
 
-    def guarded_path_action(tag, quoted_rp, cmd):
-        return [
-            "if is_protected " + quoted_rp + "; then",
-            "  printf 'DONE\\t" + tag + "\\t1\\tprotected\\t-\\n'",
-            "else",
-            "  before=$(stat -c %s -- " + quoted_rp + " 2>/dev/null)",
-            "  " + cmd,
-            "  rc=$?",
-            "  after=$(stat -c %s -- " + quoted_rp + " 2>/dev/null)",
-            "  printf 'DONE\\t" + tag + "\\t%s\\t%s\\t%s\\n' \"$rc\" "
-            "\"$before\" \"${after:-0}\"",
-            "fi",
-        ]
+    # act TAG PATH FORMAT IDENTITY CMD...: enter the parent directory without
+    # trusting the path twice. Once inside, the directory is pinned by the
+    # process, so swapping a parent for a symlink no longer redirects the action.
+    # CMD gets ./name as its last argument and must not follow a final symlink.
+    lines += [
+        "act(){ (",
+        "  tag=$1 path=$2 fmt=$3 id=$4; shift 4",
+        "  done_(){ printf 'DONE\\t%s\\t%s\\t%s\\t%s\\n' \"$tag\" \"$1\" \"$2\" \"$3\"; exit; }",
+        "  is_protected \"$path\" && done_ 1 protected -",
+        "  dir=${path%/*}; f=./${path##*/}; dir=${dir:-/}",
+        "  cd -P -- \"$dir\" 2>/dev/null || done_ 1 changed -",
+        "  [ \"$(env pwd -P)\" = \"$dir\" ] || done_ 1 changed -",
+        "  [ -f \"$f\" ] && [ ! -L \"$f\" ] || done_ 1 changed -",
+        "  [ \"$(stat -c \"$fmt\" -- \"$f\")\" = \"$id\" ] || done_ 1 changed -",
+        "  before=$(stat -c %s -- \"$f\" 2>/dev/null)",
+        "  \"$@\" \"$f\"; rc=$?",
+        "  after=$(stat -c %s -- \"$f\" 2>/dev/null)",
+        "  done_ \"$rc\" \"$before\" \"${after:-0}\"",
+        "); }",
+        # O_TRUNC on the same inode, O_NOFOLLOW, never creates
+        "empty(){ dd if=/dev/null of=\"$1\" oflag=nofollow conv=nocreat 2>/dev/null; }",
+    ]
+
+    def path_action(tag, cls, verified, cmd):
+        path, ident = verified[0], verified[2] if len(verified) > 2 else ""
+        return ["act %s %s %s %s %s" % (tag, sh_quote(path), sh_quote(_IDENTITY[cls]),
+                                        sh_quote(ident), cmd)]
 
     for c in live:
         tag = str(c["_idx"])
         cls = c["class"]
         v = c["_verify"]
         if cls == "current_log":
-            rp = sh_quote(v[0])
-            lines += guarded_path_action(tag, rp, "truncate -s 0 -- " + rp)
+            lines += path_action(tag, cls, v, "empty")
         elif cls in ("rotated_log", "coredump", "tmp"):
-            rp = sh_quote(v[0])
-            lines += guarded_path_action(tag, rp, "rm -f -- " + rp)
+            lines += path_action(tag, cls, v, "rm -f --")
         elif cls == "journal":
             lines.append("before=$(journalctl --disk-usage 2>/dev/null)")
             lines.append("journalctl --vacuum-size=" +
@@ -881,16 +959,11 @@ def build_execute_script(live, journal_keep_size):
 
 
 def parse_execute_results(res, live):
+    # Read the DONE lines even when the run failed: actions reported before a
+    # timeout or a dropped connection really happened.
     outcomes = []
-    if not res.ok:
-        for c in live:
-            outcomes.append({"id": c["id"], "class": c["class"],
-                             "action": c["action"], "path": c.get("path"),
-                             "ok": False, "freed_bytes": 0, "error": res.error})
-        return outcomes
-
     done = {}
-    for ln in res.stdout.splitlines():
+    for ln in (res.stdout or "").split("\n"):
         if not ln.startswith("DONE\t"):
             continue
         parts = ln.split("\t")
@@ -904,7 +977,9 @@ def parse_execute_results(res, live):
         base = {"id": c["id"], "class": c["class"], "action": c["action"],
                 "path": c.get("path")}
         if not d:
-            outcomes.append(dict(base, ok=False, freed_bytes=0, error="no result"))
+            outcomes.append(dict(
+                base, ok=False, freed_bytes=0,
+                error="outcome unknown: %s" % (res.error or "no result")))
             continue
         rc, field1, field2 = d
         ok = rc == "0"
@@ -917,6 +992,10 @@ def parse_execute_results(res, live):
         if field1 == "protected":
             outcomes.append(dict(base, ok=False, freed_bytes=0,
                                  error="protected path"))
+            continue
+        if field1 == "changed":
+            outcomes.append(dict(base, ok=False, freed_bytes=0,
+                                 error="changed since confirmation, not touched"))
             continue
         before, after = _to_int(field1), _to_int(field2)
         freed = max(0, (before or 0) - (after or 0)) if before is not None else 0
@@ -1031,8 +1110,8 @@ def apply_main(args):
         ans = input("Apply %d action(s) on %s? [y/N/q] "
                     % (len(live), h["host"])).strip().lower()
         if ans == "q":
-            say("Stopping.")
-            break
+            say("Stopping. No changes were made on any host.")
+            return 0
         if ans == "y":
             approved[h["host"]] = live
 
@@ -1043,6 +1122,8 @@ def apply_main(args):
 
     say("")
     say("Applying to %d host(s)..." % len(approved))
+    exec_cfg = copy.copy(cfg)
+    exec_cfg.cmd_timeout = max(cfg.cmd_timeout, args.exec_timeout)
     outcomes = {}
     with cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
         futs = {}
@@ -1051,7 +1132,7 @@ def apply_main(args):
             if not live:
                 continue
             script = build_execute_script(live, args.journal_keep_size)
-            futs[ex.submit(run_one, h["connect"], script, cfg)] = h
+            futs[ex.submit(run_one, h["connect"], script, exec_cfg)] = h
         for fut in cf.as_completed(futs):
             h = futs[fut]
             res = fut.result()
@@ -1135,6 +1216,8 @@ def build_parser():
     a.add_argument("--plan", required=True, metavar="PATH")
     a.add_argument("--force", action="store_true",
                    help="accept a plan older than %d days" % MAX_PLAN_AGE_DAYS)
+    a.add_argument("--exec-timeout", type=int, default=1800, metavar="SECS",
+                   help="time one host may take to reclaim (default: %(default)s)")
     a.add_argument("--journal-keep-size", default="100M", metavar="SIZE",
                    help="journalctl --vacuum-size target (default: %(default)s)")
     a.add_argument("--results", default="diskspace_results.json", metavar="PATH")

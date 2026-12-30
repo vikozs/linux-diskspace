@@ -64,7 +64,7 @@ this one is disk space, not configuration.
   `/etc` or `/home`) and checked against the deny list twice — once during
   re-validation, once again immediately before the mutating command runs.
 - **Truncate in place, never delete-and-recreate**, for logs a daemon holds
-  open (`truncate -s 0`, not `rm` + touch).
+  open (emptied in place, not `rm` + touch).
 - **Old kernels only via `dnf`**, never direct file deletion — and `apply`
   re-derives the removal list live (`dnf repoquery --installonly
   --latest-limit=-N`) rather than trusting the plan's snapshot.
@@ -110,7 +110,10 @@ this one is disk space, not configuration.
 
 Rules that apply regardless of class:
 
-- Truncate uses `truncate -s 0`, in place, never delete-and-recreate.
+- Truncate empties the file in place, never delete-and-recreate.
+- Each class may only touch files under its own directories (`/var/log`,
+  `/var/lib/systemd/coredump`, `/var/crash`, `/tmp`, `/var/tmp`).
+- A file that was replaced after you confirmed is left alone and reported.
 - Every path is resolved with `realpath` before anything touches it, and
   re-checked against the protected-path list after resolution — so a
   symlink cannot be used to escape into a protected tree.
@@ -183,7 +186,8 @@ Apply 4 action(s) on web01.example.com? [y/N/q]
 ```
 
 - `y` applies every listed action on that host; `N` (default) skips the
-  host; `q` stops the whole run.
+  host; `q` stops the whole run without touching any host, also those already
+  approved.
 - Anything that failed re-validation (path missing, now protected, or —
   for `/tmp`/`/var/tmp` candidates — no longer old enough) is silently
   dropped from the list rather than shown as a false promise.
@@ -209,6 +213,7 @@ for the full list. The options that shape behaviour most:
 | `--tmp-max-age-days` | discover | Opt-in: propose deleting `/tmp`/`/var/tmp` files older than `D` days. Omit for report-only. |
 | `--keep-kernels` | both | Non-running kernels to keep besides the running one (default `2`). |
 | `--journal-keep-size` | apply | `journalctl --vacuum-size` target (default `100M`). |
+| `--exec-timeout` | apply | Time one host may take to reclaim, in seconds (default `1800`). |
 | `--force` | apply | Accept a plan older than 7 days. |
 | `--workers` | both | Parallel hosts (default `8`). |
 
